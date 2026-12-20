@@ -53,3 +53,20 @@ Snapshots append to `~/.local/state/nodewatch/history.jsonl`.
 ```sh
 cargo test --release   # 10 tests: human units, statvfs, writers, prune allowlist, diff
 ```
+
+## Build for everyone
+
+```sh
+./scripts/build.sh        # Linux x86_64 + aarch64, static musl, -> dist/*.tar.gz + SHA256SUMS
+```
+
+Darwin (x86_64/arm64) and Windows (x86_64) binaries are built by GitHub
+Actions on a `v*` tag push (`.github/workflows/release.yml`) and attached to
+the GitHub Release with checksums.
+
+To publish:
+
+```sh
+gh repo create nodewatch --public --source=. --push   # first time only
+git tag v0.1.0 && git push --tags                     # triggers the release
+```
