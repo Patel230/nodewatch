@@ -11,7 +11,7 @@ mod tui;
 mod writers;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use disk::{human, Stats};
 use std::process::ExitCode;
 
@@ -71,11 +71,29 @@ enum Cmd {
         procs: usize,
     },
     /// SMART health for all block devices (needs root for most drives).
-    Smart,
+    Smart {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Health checks: disk/inode/temp/swap/load thresholds. Exit 2 on crit, 1 on warn.
-    Doctor,
+    Doctor {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Disk I/O rates over a 1s sample.
-    Io,
+    Io {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate shell completions (bash, zsh, fish, powershell, elvish).
+    Completions {
+        /// Shell to generate for.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Interactive TUI dashboard.
     Watch {
         /// Refresh interval in seconds.
@@ -103,9 +121,18 @@ fn run() -> Result<()> {
         Cmd::Prune { apply } => cmd_prune(apply),
         Cmd::History { last } => cmd_history(last),
         Cmd::Sys { json, procs } => cmd_sys(json, procs),
-        Cmd::Smart => cmd_smart(),
-        Cmd::Doctor => cmd_doctor(),
-        Cmd::Io => cmd_io(),
+        Cmd::Smart { json } => cmd_smart(json),
+        Cmd::Doctor { json } => cmd_doctor(json),
+        Cmd::Io { json } => cmd_io(json),
+        Cmd::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "nodewatch",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
         Cmd::Watch { interval } => tui::run(interval),
     }
 }
@@ -310,8 +337,12 @@ fn cmd_sys(json: bool, procs: usize) -> Result<()> {
     Ok(())
 }
 
-fn cmd_smart() -> Result<()> {
+fn cmd_smart(json: bool) -> Result<()> {
     let infos = smart::all();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&infos)?);
+        return Ok(());
+    }
     if infos.is_empty() {
         println!("smartctl not installed — install smartmontools for SMART health");
         return Ok(());
@@ -336,8 +367,12 @@ fn cmd_smart() -> Result<()> {
     Ok(())
 }
 
-fn cmd_doctor() -> Result<()> {
+fn cmd_doctor(json: bool) -> Result<()> {
     let checks = doctor::run(doctor::Thresholds::default());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&checks)?);
+        std::process::exit(doctor::exit_code(&checks));
+    }
     for c in &checks {
         let tag = match c.severity {
             doctor::Severity::Ok => " OK ",
@@ -364,8 +399,13 @@ fn cmd_doctor() -> Result<()> {
     std::process::exit(doctor::exit_code(&checks));
 }
 
-fn cmd_io() -> Result<()> {
-    for r in io::sample_rates(std::time::Duration::from_secs(1)) {
+fn cmd_io(json: bool) -> Result<()> {
+    let rates = io::sample_rates(std::time::Duration::from_secs(1));
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rates)?);
+        return Ok(());
+    }
+    for r in &rates {
         println!(
             "{:<10} {:>9.1} KiB/s read  {:>9.1} KiB/s write  ({} r/s, {} w/s)",
             r.device, r.read_kbs, r.write_kbs, r.reads_per_sec as u64, r.writes_per_sec as u64
