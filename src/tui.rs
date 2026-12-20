@@ -144,7 +144,9 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                         KeyCode::Esc => { app.cmd_focus = false; app.cmd_line.clear(); }
                         KeyCode::Enter => {
                             let input = app.cmd_line.clone();
-                            if input.trim() == ":q" || input.trim() == ":quit" { return Ok(()); }
+                            // ':' was consumed to enter command mode, so the
+                            // line itself never contains the leading colon.
+                            if input.trim() == "q" || input.trim() == "quit" { return Ok(()); }
                             app.run_command(&input);
                         }
                         KeyCode::Backspace => { app.cmd_line.pop(); }
@@ -220,7 +222,7 @@ fn draw(f: &mut Frame, app: &App) {
 
     if show_output {
         match app.tab {
-            Tab::Disks => draw_disks(f, app, chunks[1], chunks[1]),
+            Tab::Disks => draw_disks(f, app, chunks[1], None),
             Tab::System => draw_system(f, app, chunks[1]),
             Tab::Procs => draw_procs(f, app, chunks[1], chunks[1]),
         }
@@ -231,7 +233,7 @@ fn draw(f: &mut Frame, app: &App) {
         );
     } else {
         match app.tab {
-            Tab::Disks => draw_disks(f, app, chunks[1], chunks[2]),
+            Tab::Disks => draw_disks(f, app, chunks[1], Some(chunks[2])),
             Tab::System => draw_system(f, app, chunks[1]),
             Tab::Procs => draw_procs(f, app, chunks[1], chunks[2]),
         }
@@ -248,7 +250,7 @@ fn draw(f: &mut Frame, app: &App) {
     );
 }
 
-fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Rect) {
+fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect>) {
     // Drive gauges
     let mut lines: Vec<Line> = Vec::new();
     for (i, st) in app.stats.iter().enumerate() {
@@ -278,10 +280,12 @@ fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Rect) {
         Some(st) => format!(" top dirs — {} ", st.mount.mountpoint),
         None => " top dirs ".to_string(),
     };
-    f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
-        bottom_area,
-    );
+    if let Some(bottom_area) = bottom_area {
+        f.render_widget(
+            List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
+            bottom_area,
+        );
+    }
 }
 
 fn draw_system(f: &mut Frame, app: &App, area: Rect) {
