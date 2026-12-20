@@ -1,5 +1,5 @@
 //! Snapshot history: append one JSON line per run to
-//! ~/.local/state/ssdwatch/history.jsonl. `history` diffs the last two
+//! ~/.local/state/nodewatch/history.jsonl. `history` diffs the last two
 //! snapshots to show what grew.
 
 use anyhow::Result;
@@ -34,12 +34,12 @@ impl MountStat {
 
 pub fn state_dir() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(x).join("ssdwatch");
+        return PathBuf::from(x).join("nodewatch");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/state/ssdwatch");
+        return PathBuf::from(home).join(".local/state/nodewatch");
     }
-    PathBuf::from(".ssdwatch-state")
+    PathBuf::from(".nodewatch-state")
 }
 
 pub fn history_file() -> PathBuf {

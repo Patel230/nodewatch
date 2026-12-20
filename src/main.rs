@@ -12,7 +12,7 @@ use disk::{human, Stats};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "ssdwatch", about = "SSD/disk monitor & hygiene for the NUC", version)]
+#[command(name = "nodewatch", about = "Know your machine", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -78,7 +78,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("ssdwatch: {e:#}");
+            eprintln!("nodewatch: {e:#}");
             ExitCode::FAILURE
         }
     }
@@ -239,7 +239,7 @@ fn cmd_sys(json: bool, procs: usize) -> Result<()> {
 fn cmd_history(last: Option<usize>) -> Result<()> {
     let snaps = state::load_recent(10)?;
     if snaps.is_empty() {
-        println!("no history yet — run `ssdwatch status` once");
+        println!("no history yet — run `nodewatch status` once");
         return Ok(());
     }
     if let Some(n) = last {
@@ -249,7 +249,7 @@ fn cmd_history(last: Option<usize>) -> Result<()> {
         return Ok(());
     }
     if snaps.len() < 2 {
-        println!("need ≥2 snapshots for a diff — run `ssdwatch status` again");
+        println!("need ≥2 snapshots for a diff — run `nodewatch status` again");
         return Ok(());
     }
     let (prev, cur) = (&snaps[snaps.len() - 2], &snaps[snaps.len() - 1]);

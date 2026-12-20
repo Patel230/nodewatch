@@ -1,8 +1,8 @@
 [package]
-name = "ssdwatch"
+name = "nodewatch"
 version = "0.1.0"
 edition = "2021"
-description = "SSD/disk monitor and hygiene tool for the NUC: usage, inodes, writers, safe prune"
+description = "Know your machine — full-machine disk, CPU, RAM, process and hygiene monitor"
 license = "MIT"
 
 [dependencies]
