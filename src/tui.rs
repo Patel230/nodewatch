@@ -163,7 +163,7 @@ fn draw(f: &mut Frame, app: &App) {
 
     let tab_name = match app.tab { Tab::Disks => "1 Disks", Tab::System => "2 System", Tab::Procs => "3 Processes" };
     f.render_widget(
-        Paragraph::new(format!("ssdwatch · {tab_name}   (1 disks · 2 system · 3 procs)"))
+        Paragraph::new(format!("nodewatch · {tab_name}   (1 disks · 2 system · 3 procs)"))
             .style(Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
         chunks[0],
     );

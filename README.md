@@ -1,7 +1,10 @@
-# ssdwatch
+# nodewatch
 
-SSD/disk monitor & hygiene for the NUC. One Rust binary, stdlib-free hot path
-(no shelling out for usage/inodes), ratatui TUI.
+**Know your machine.**
+
+Full-machine disk, CPU, RAM, process and hygiene monitor for the NUC.
+One Rust binary, stdlib-free hot path (no shelling out for usage/inodes),
+ratatui TUI.
 
 ## Layout
 
@@ -16,20 +19,20 @@ SSD/disk monitor & hygiene for the NUC. One Rust binary, stdlib-free hot path
 
 ```sh
 cargo build --release
-install -Dm755 target/release/ssdwatch ~/.local/bin/ssdwatch
+install -Dm755 target/release/nodewatch ~/.local/bin/nodewatch
 ```
 
 ## Commands
 
 ```sh
-ssdwatch status              # all drives: gauges + inodes; appends history snapshot
-ssdwatch status --json       # machine-readable
-ssdwatch scan /mnt/ssd256    # top dirs + biggest files (default: every drive)
-ssdwatch writers             # processes with open files per mount (finds audit harness)
-ssdwatch prune               # safe cleanup candidates — dry-run
-ssdwatch prune --apply       # delete them (allowlist only, see below)
-ssdwatch history             # growth since previous snapshot
-ssdwatch watch               # TUI: q quit, j/k or 1-9 select, r refresh
+nodewatch status              # all drives: gauges + inodes; appends history snapshot
+nodewatch status --json       # machine-readable
+nodewatch scan /mnt/ssd256    # top dirs + biggest files (default: every drive)
+nodewatch writers             # processes with open files per mount (finds audit harness)
+nodewatch prune               # safe cleanup candidates — dry-run
+nodewatch prune --apply       # delete them (allowlist only, see below)
+nodewatch history             # growth since previous snapshot
+nodewatch watch               # TUI: q quit, j/k or 1-9 select, r refresh
 ```
 
 ## Prune safety
@@ -42,7 +45,7 @@ Allowlist-only, never touches source, `.git`, or `node_modules`:
 
 ## History
 
-Snapshots append to `~/.local/state/ssdwatch/history.jsonl`.
+Snapshots append to `~/.local/state/nodewatch/history.jsonl`.
 `history` diffs the last two.
 
 ## Tests
