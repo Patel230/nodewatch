@@ -509,7 +509,7 @@ pub fn disk_io() -> Vec<IoStat> {
             });
         }
     }
-    out.sort_by(|a, b| (b.read_bytes + b.write_bytes).cmp(&(a.read_bytes + a.write_bytes)));
+    out.sort_by_key(|d| std::cmp::Reverse(d.read_bytes + d.write_bytes));
     out
 }
 
