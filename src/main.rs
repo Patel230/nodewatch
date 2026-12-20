@@ -1,4 +1,5 @@
 mod disk;
+mod system;
 mod prune;
 mod render;
 mod state;
@@ -56,6 +57,15 @@ enum Cmd {
         #[arg(long)]
         last: Option<usize>,
     },
+    /// Full machine: CPU, RAM, processes, IO, devices, temps.
+    Sys {
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Number of top processes to show.
+        #[arg(long, default_value_t = 10)]
+        procs: usize,
+    },
     /// Interactive TUI dashboard.
     Watch {
         /// Refresh interval in seconds.
@@ -82,6 +92,7 @@ fn run() -> Result<()> {
         Cmd::Writers { mount } => cmd_writers(mount.as_deref()),
         Cmd::Prune { apply } => cmd_prune(apply),
         Cmd::History { last } => cmd_history(last),
+        Cmd::Sys { json, procs } => cmd_sys(json, procs),
         Cmd::Watch { interval } => tui::run(interval),
     }
 }
@@ -182,6 +193,46 @@ fn cmd_prune(apply: bool) -> Result<()> {
         }
     }
     println!("freed {total_freed} (reported)", total_freed = human(freed));
+    Ok(())
+}
+
+fn cmd_sys(json: bool, procs: usize) -> Result<()> {
+    let info = system::SystemInfo::load_all()?;
+    if json {
+        let mut v = serde_json::to_value(&info)?;
+        if let Some(m) = v.as_object_mut() {
+            m.insert("processes".into(), serde_json::to_value(system::top_processes(procs)?).unwrap_or_default());
+            m.insert("disk_io".into(), serde_json::to_value(system::disk_io()).unwrap_or_default());
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    println!("{}  ·  {}  ·  kernel {}  ·  up {}", info.hostname, info.os, info.kernel, system::fmt_uptime(info.uptime_secs));
+    println!("load {:>5.2} {:>5.2} {:>5.2}   CPU {}  {} cores / {} threads  (max {:.0} MHz, avg usage since boot {:.0}%)",
+        info.load[0], info.load[1], info.load[2], info.cpu.model, info.cpu.cores, info.cpu.threads, info.cpu.max_mhz, info.cpu.usage_pct);
+    if let Some(t) = info.temps.first() {
+        println!("temp: {} {:.0}°C", t.0, t.1);
+    }
+    println!("RAM  {} used / {} total  (free {}, avail {}, cache {})",
+        disk::human(info.mem.used), disk::human(info.mem.total), disk::human(info.mem.free), disk::human(info.mem.available), disk::human(info.mem.cached));
+    if info.swap.total > 0 {
+        println!("SWAP {} used / {} total", disk::human(info.swap.used), disk::human(info.swap.total));
+    }
+    println!("-- devices --");
+    for d in &info.devices {
+        println!("  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
+            d.name, disk::human(d.size_bytes), d.transport, d.model, d.serial, d.wear_label(), d.temp_label());
+    }
+    println!("-- disk IO (since boot) --");
+    for io in system::disk_io() {
+        println!("  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
+            io.device, disk::human(io.read_bytes), disk::human(io.write_bytes), io.reads, io.writes);
+    }
+    println!("-- top processes --");
+    for p in system::top_processes(procs)? {
+        println!("  {:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
+            p.pid, p.cpu_pct, p.mem_pct, disk::human(p.rss_kb * 1024), p.name, p.state);
+    }
     Ok(())
 }
 

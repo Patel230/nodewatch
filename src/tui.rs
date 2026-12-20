@@ -9,7 +9,7 @@ use crossterm::{
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use crate::disk::{human, Stats};
 use crate::render::gauge_line;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab { Disks, System, Procs }
+
 struct App {
     stats: Vec<Stats>,
     top: Vec<(String, u64)>, // (path, bytes) for selected drive
@@ -29,6 +32,10 @@ struct App {
     last: Instant,
     message: String,
     top_rx: Option<std::sync::mpsc::Receiver<Vec<(String, u64)>>>,
+    tab: Tab,
+    sys: Option<crate::system::SystemInfo>,
+    procs: Vec<crate::system::ProcStat>,
+    ios: Vec<crate::system::IoStat>,
 }
 
 impl App {
@@ -41,6 +48,10 @@ impl App {
             last: Instant::now(),
             message: String::new(),
             top_rx: None,
+            tab: Tab::Disks,
+            sys: None,
+            procs: Vec::new(),
+            ios: Vec::new(),
         }
     }
 
@@ -52,6 +63,9 @@ impl App {
             self.selected = 0;
         }
         self.last = Instant::now();
+        self.sys = crate::system::SystemInfo::load_all().ok();
+        self.procs = crate::system::top_processes(20).unwrap_or_default();
+        self.ios = crate::system::disk_io();
         if let Some(st) = self.stats.get(self.selected).cloned() {
             let (tx, rx) = std::sync::mpsc::channel();
             self.top_rx = Some(rx);
@@ -114,7 +128,16 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                             app.refresh();
                         }
                     }
-                    KeyCode::Char(c @ '1'..='9') => {
+                    KeyCode::Char('1') => { app.tab = Tab::Disks; app.refresh(); }
+                    KeyCode::Char('2') => { app.tab = Tab::System; app.refresh(); }
+                    KeyCode::Char('3') => { app.tab = Tab::Procs; app.refresh(); }
+                    KeyCode::Char('4') => {
+                        if !app.stats.is_empty() {
+                            app.selected = (app.selected + 1) % app.stats.len();
+                            app.refresh();
+                        }
+                    }
+                    KeyCode::Char(c @ '5'..='9') => {
                         let i = (c as usize) - ('1' as usize);
                         if i < app.stats.len() {
                             app.selected = i;
@@ -135,9 +158,30 @@ fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(40), Constraint::Length(1)])
+        .constraints([Constraint::Length(1), Constraint::Percentage(60), Constraint::Percentage(35), Constraint::Length(1)])
         .split(area);
 
+    let tab_name = match app.tab { Tab::Disks => "1 Disks", Tab::System => "2 System", Tab::Procs => "3 Processes" };
+    f.render_widget(
+        Paragraph::new(format!("ssdwatch · {tab_name}   (1 disks · 2 system · 3 procs)"))
+            .style(Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
+        chunks[0],
+    );
+
+    match app.tab {
+        Tab::Disks => draw_disks(f, app, chunks[1], chunks[2]),
+        Tab::System => draw_system(f, app, chunks[1]),
+        Tab::Procs => draw_procs(f, app, chunks[1], chunks[2]),
+    }
+
+    f.render_widget(
+        Paragraph::new(format!("q quit · r refresh · j/k select · {interval}s auto-refresh", interval = app.interval.as_secs()))
+            .style(Style::default().fg(Color::DarkGray)),
+        chunks[3],
+    );
+}
+
+fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Rect) {
     // Drive gauges
     let mut lines: Vec<Line> = Vec::new();
     for (i, st) in app.stats.iter().enumerate() {
@@ -154,7 +198,7 @@ fn draw(f: &mut Frame, app: &App) {
     }
     f.render_widget(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" drives (j/k select) ")),
-        chunks[0],
+        top_area,
     );
 
     // Top dirs for selected drive
@@ -169,12 +213,54 @@ fn draw(f: &mut Frame, app: &App) {
     };
     f.render_widget(
         List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
-        chunks[1],
+        bottom_area,
     );
+}
 
+fn draw_system(f: &mut Frame, app: &App, area: Rect) {
+    let Some(sys) = &app.sys else {
+        f.render_widget(Paragraph::new("collecting…").block(Block::default().borders(Borders::ALL)), area);
+        return;
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(format!("{}  ·  {}  ·  kernel {}  ·  up {}", sys.hostname, sys.os, sys.kernel, crate::system::fmt_uptime(sys.uptime_secs))));
+    lines.push(Line::from(format!("load {:>5.2} {:>5.2} {:>5.2}", sys.load[0], sys.load[1], sys.load[2])));
+    lines.push(Line::from(format!("CPU {}  {} cores / {} threads  (max {:.0} MHz, since-boot usage {:.0}%)", sys.cpu.model, sys.cpu.cores, sys.cpu.threads, sys.cpu.max_mhz, sys.cpu.usage_pct)));
+    for (zone, t) in &sys.temps {
+        lines.push(Line::from(format!("temp {zone}: {t:.0}°C")));
+    }
+    lines.push(Line::from(format!("RAM  {} used / {} total  (free {}, avail {}, cache {})",
+        crate::disk::human(sys.mem.used), crate::disk::human(sys.mem.total), crate::disk::human(sys.mem.free), crate::disk::human(sys.mem.available), crate::disk::human(sys.mem.cached))));
+    if sys.swap.total > 0 {
+        lines.push(Line::from(format!("SWAP {} used / {} total", crate::disk::human(sys.swap.used), crate::disk::human(sys.swap.total))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("devices:"));
+    for d in &sys.devices {
+        lines.push(Line::from(format!("  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
+            d.name, crate::disk::human(d.size_bytes), d.transport, d.model, d.serial, d.wear_label(), d.temp_label())));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("disk IO (since boot):"));
+    for io in &app.ios {
+        lines.push(Line::from(format!("  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
+            io.device, crate::disk::human(io.read_bytes), crate::disk::human(io.write_bytes), io.reads, io.writes)));
+    }
     f.render_widget(
-        Paragraph::new(format!("q quit · r refresh · j/k select · {interval}s auto-refresh", interval = app.interval.as_secs()))
-            .style(Style::default().fg(Color::DarkGray)),
-        chunks[2],
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" system ")),
+        area,
+    );
+}
+
+fn draw_procs(f: &mut Frame, app: &App, top_area: Rect, _bottom: Rect) {
+    let items: Vec<ListItem> = app
+        .procs
+        .iter()
+        .map(|p| ListItem::new(format!("{:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
+            p.pid, p.cpu_pct, p.mem_pct, crate::disk::human(p.rss_kb * 1024), p.name, p.state)))
+        .collect();
+    f.render_widget(
+        List::new(items).block(Block::default().borders(Borders::ALL).title(" top processes (by lifetime CPU) ")),
+        top_area,
     );
 }
