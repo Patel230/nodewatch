@@ -36,6 +36,9 @@ struct App {
     sys: Option<crate::system::SystemInfo>,
     procs: Vec<crate::system::ProcStat>,
     ios: Vec<crate::system::IoStat>,
+    cmd_line: String,
+    cmd_output: Vec<String>,
+    cmd_focus: bool,
 }
 
 impl App {
@@ -52,6 +55,9 @@ impl App {
             sys: None,
             procs: Vec::new(),
             ios: Vec::new(),
+            cmd_line: String::new(),
+            cmd_output: Vec::new(),
+            cmd_focus: false,
         }
     }
 
@@ -75,6 +81,29 @@ impl App {
                 }
             });
         }
+    }
+
+    fn run_command(&mut self, input: &str) {
+        let input = input.trim();
+        let (name, rest) = match input.split_once(char::is_whitespace) {
+            Some((n, r)) => (n, r.trim()),
+            None => (input, ""),
+        };
+        let args: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+        match name {
+            "q" | "quit" => { /* handled by caller */ }
+            "clear" => { self.cmd_output.clear(); }
+            _ => match crate::commands::run(name, &args) {
+                Ok(text) => {
+                    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+                    lines.insert(0, format!("$ {input}"));
+                    self.cmd_output = lines;
+                }
+                Err(e) => self.cmd_output = vec![format!("$ {input}"), format!("error: {e:#}")],
+            },
+        }
+        self.cmd_line.clear();
+        self.cmd_focus = false;
     }
 
     fn poll_top(&mut self) {
@@ -110,8 +139,23 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                 if k.kind == KeyEventKind::Release {
                     continue;
                 }
+                if app.cmd_focus {
+                    match k.code {
+                        KeyCode::Esc => { app.cmd_focus = false; app.cmd_line.clear(); }
+                        KeyCode::Enter => {
+                            let input = app.cmd_line.clone();
+                            if input.trim() == ":q" || input.trim() == ":quit" { return Ok(()); }
+                            app.run_command(&input);
+                        }
+                        KeyCode::Backspace => { app.cmd_line.pop(); }
+                        KeyCode::Char(c) => { app.cmd_line.push(c); }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match k.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                    KeyCode::Char(':') => { app.cmd_focus = true; app.cmd_line.clear(); }
                     KeyCode::Char('r') => {
                         app.refresh();
                         app.message = "refreshed".into();
@@ -156,9 +200,15 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
 
 fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
+    let show_output = !app.cmd_output.is_empty() || app.cmd_focus;
+    let constraints: Vec<Constraint> = if show_output {
+        vec![Constraint::Length(1), Constraint::Percentage(35), Constraint::Percentage(35), Constraint::Length(1)]
+    } else {
+        vec![Constraint::Length(1), Constraint::Percentage(60), Constraint::Percentage(35), Constraint::Length(1)]
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Percentage(60), Constraint::Percentage(35), Constraint::Length(1)])
+        .constraints(constraints)
         .split(area);
 
     let tab_name = match app.tab { Tab::Disks => "1 Disks", Tab::System => "2 System", Tab::Procs => "3 Processes" };
@@ -168,15 +218,32 @@ fn draw(f: &mut Frame, app: &App) {
         chunks[0],
     );
 
-    match app.tab {
-        Tab::Disks => draw_disks(f, app, chunks[1], chunks[2]),
-        Tab::System => draw_system(f, app, chunks[1]),
-        Tab::Procs => draw_procs(f, app, chunks[1], chunks[2]),
+    if show_output {
+        match app.tab {
+            Tab::Disks => draw_disks(f, app, chunks[1], chunks[1]),
+            Tab::System => draw_system(f, app, chunks[1]),
+            Tab::Procs => draw_procs(f, app, chunks[1], chunks[1]),
+        }
+        let items: Vec<ListItem> = app.cmd_output.iter().map(|l| ListItem::new(l.clone())).collect();
+        f.render_widget(
+            List::new(items).block(Block::default().borders(Borders::ALL).title(" output ")),
+            chunks[2],
+        );
+    } else {
+        match app.tab {
+            Tab::Disks => draw_disks(f, app, chunks[1], chunks[2]),
+            Tab::System => draw_system(f, app, chunks[1]),
+            Tab::Procs => draw_procs(f, app, chunks[1], chunks[2]),
+        }
     }
 
+    let footer = if app.cmd_focus {
+        format!(":{}", app.cmd_line)
+    } else {
+        format!(": command · q quit · r refresh · j/k select · {interval}s auto-refresh", interval = app.interval.as_secs())
+    };
     f.render_widget(
-        Paragraph::new(format!("q quit · r refresh · j/k select · {interval}s auto-refresh", interval = app.interval.as_secs()))
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
         chunks[3],
     );
 }

@@ -1,3 +1,4 @@
+mod commands;
 mod disk;
 mod system;
 mod prune;

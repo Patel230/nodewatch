@@ -107,8 +107,8 @@ pub fn stat(m: &Mount) -> Result<Stats> {
         size: st.f_blocks as u64 * bsize,
         used: (st.f_blocks as u64 - st.f_bfree as u64) * bsize,
         avail: st.f_bavail as u64 * bsize,
-        inodes: st.f_files,
-        inodes_used: st.f_files - st.f_ffree,
+        inodes: st.f_files as u64,
+        inodes_used: (st.f_files - st.f_ffree) as u64,
     })
 }
 
