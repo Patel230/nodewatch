@@ -135,11 +135,25 @@ pub fn stat(m: &Mount) -> Result<Stats> {
     })
 }
 
-/// Non-Unix fallback: statvfs is unavailable; report a zero-usage placeholder
-/// so the TUI still lists the mount. (Windows/macOS get full values via the
-/// `sysinfo` backend in system.rs; disk gauges there are best-effort.)
+/// Non-Unix: no statvfs — take real capacity from sysinfo's disk list,
+/// matched by mount point. Inodes are not exposed there, so they report 0.
 #[cfg(not(unix))]
 pub fn stat(m: &Mount) -> Result<Stats> {
+    let mut disks = sysinfo::Disks::new_with_refreshed_list();
+    for d in disks.list() {
+        if d.mount_point().to_string_lossy() == m.mountpoint {
+            let total = d.total_space();
+            let avail = d.available_space();
+            return Ok(Stats {
+                mount: m.clone(),
+                size: total,
+                used: total.saturating_sub(avail),
+                avail,
+                inodes: 0,
+                inodes_used: 0,
+            });
+        }
+    }
     Ok(Stats {
         mount: m.clone(),
         size: 0,

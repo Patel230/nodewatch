@@ -2,37 +2,55 @@
 
 **Know your machine.**
 
-Full-machine disk, CPU, RAM, process and hygiene monitor for the NUC.
-One Rust binary, stdlib-free hot path (no shelling out for usage/inodes),
-ratatui TUI.
-
-## Layout
-
-| Drive | Mount | Contents |
-|---|---|---|
-| `nvme0n1` (Micron 3400) | `/` | OS, `~/Desktop/OmniNodeWork2026-27` (86 GB live worktree) |
-| `sdb` (Micron 3400, USB) | `/mnt/data1` | old `Desktop/`, `home/` caches (npm/rustup/go) |
-| `sdc` (Micron 3400, USB) | `/mnt/data2` | `attic/` worktrees + Docker volume bind mounts |
-| `sda` (SSD 256GB, SATA) | `/mnt/ssd256` | org clones (linked from `~/Desktop`), `.trace-audit-work` |
+Full-machine disk, CPU, RAM, process and hygiene monitor. One Rust binary,
+ratatui TUI, no shelling out for usage/inodes.
 
 ## Install
 
 ```sh
-cargo build --release
-install -Dm755 target/release/nodewatch ~/.local/bin/nodewatch
+# Linux (x86_64 / aarch64)
+curl -fsSL https://raw.githubusercontent.com/Patel230/nodewatch/master/install.sh | sh
+
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Patel230/nodewatch/master/install.ps1 | iex
+
+# macOS / any platform with Rust
+cargo install nodewatch   # (once published to crates.io)
+```
+
+Shell completions:
+
+```sh
+nodewatch completions bash > ~/.local/share/bash-completion/completions/nodewatch
+nodewatch completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_nodewatch"
+nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 ```
 
 ## Commands
 
-```sh
-nodewatch status              # all drives: gauges + inodes; appends history snapshot
-nodewatch status --json       # machine-readable
-nodewatch scan /mnt/ssd256    # top dirs + biggest files (default: every drive)
-nodewatch writers             # processes with open files per mount (finds audit harness)
-nodewatch prune               # safe cleanup candidates — dry-run
-nodewatch prune --apply       # delete them (allowlist only, see below)
-nodewatch history             # growth since previous snapshot
-nodewatch watch               # TUI: q quit, j/k or 1-9 select, r refresh
+| Command | What it does |
+|---|---|
+| `nodewatch watch` | Interactive TUI — `1` disks · `2` system · `3` processes, `:` command palette, `q` quit |
+| `nodewatch status` | All drives: usage gauges + inodes; appends a history snapshot |
+| `nodewatch sys` | Full machine: CPU, RAM, swap, devices, temps, disk IO, top processes |
+| `nodewatch scan [mount]` | Top dirs + biggest files (default: every drive) |
+| `nodewatch writers [mount]` | Processes with open files — find what's growing a drive |
+| `nodewatch prune` | Safe cleanup candidates (dry-run by default) |
+| `nodewatch prune --apply` | Delete the allowlist only (never source, `.git`, or `node_modules`) |
+| `nodewatch smart` | SMART health via `smartctl -H -j` (needs root for most drives) |
+| `nodewatch doctor` | Threshold alerts: disk/inode/temp/swap/load/wear. Exit 2 on crit, 1 on warn |
+| `nodewatch io` | Live read/write KiB/s per device (1s sample) |
+| `nodewatch history` | Growth since previous snapshot |
+| `nodewatch completions <shell>` | bash / zsh / fish / powershell / elvish |
+
+Most commands accept `--json` (`status`, `sys`, `smart`, `doctor`, `io`).
+
+### TUI command palette
+
+Inside `watch`, press `:` and run any subcommand without leaving the dashboard:
+
+```
+:status   :sys   :scan /mnt/ssd256   :writers   :prune --apply   :doctor   :io   :history   :help
 ```
 
 ## Prune safety
@@ -48,25 +66,29 @@ Allowlist-only, never touches source, `.git`, or `node_modules`:
 Snapshots append to `~/.local/state/nodewatch/history.jsonl`.
 `history` diffs the last two.
 
-## Tests
+## Platform support
+
+- **Linux** — fast path: `/proc` + `/sys` + `statvfs` (no dependencies).
+- **macOS / Windows** — `sysinfo` backend for mounts, CPU, RAM, processes;
+  disk gauges via sysinfo capacity. `writers`/`prune`/`smart` are Linux-oriented
+  and report empty state elsewhere.
+
+## Build
 
 ```sh
-cargo test --release   # 10 tests: human units, statvfs, writers, prune allowlist, diff
-```
-
-## Build for everyone
-
-```sh
-./scripts/build.sh        # Linux x86_64 + aarch64, static musl, -> dist/*.tar.gz + SHA256SUMS
+./scripts/build.sh        # Linux x86_64 + aarch64 (musl static) -> dist/
 ```
 
 Darwin (x86_64/arm64) and Windows (x86_64) binaries are built by GitHub
-Actions on a `v*` tag push (`.github/workflows/release.yml`) and attached to
-the GitHub Release with checksums.
-
-To publish:
+Actions on a `v*` tag push and attached to the release with checksums.
 
 ```sh
-gh repo create nodewatch --public --source=. --push   # first time only
-git tag v0.1.0 && git push --tags                     # triggers the release
+git tag v0.2.0 && git push --tags
+```
+
+## Tests
+
+```sh
+cargo test --release   # 23 tests
+cargo clippy --all-targets -- -D warnings
 ```
