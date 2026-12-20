@@ -194,7 +194,7 @@ fn read_devices() -> Vec<Device> {
         }
         // Only whole disks: /sys/block/<name> exists and it's not a partition.
         let base = format!("/sys/block/{name}");
-        if !Path_exists(&base) { continue; }
+        if !path_exists(&base) { continue; }
         if fs::read_to_string(format!("{base}/partition")).map(|s| s.trim() != "0").unwrap_or(false) {
             continue; // partition
         }
@@ -229,7 +229,7 @@ fn read_devices() -> Vec<Device> {
     out
 }
 
-fn Path_exists(p: &str) -> bool { std::path::Path::new(p).exists() }
+fn path_exists(p: &str) -> bool { std::path::Path::new(p).exists() }
 
 fn read_sysfs(p: &str) -> String {
     fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
