@@ -22,7 +22,11 @@ use crate::disk::{human, Stats};
 use crate::render::gauge_line;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab { Disks, System, Procs }
+enum Tab {
+    Disks,
+    System,
+    Procs,
+}
 
 struct App {
     stats: Vec<Stats>,
@@ -92,7 +96,9 @@ impl App {
         let args: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
         match name {
             "q" | "quit" => { /* handled by caller */ }
-            "clear" => { self.cmd_output.clear(); }
+            "clear" => {
+                self.cmd_output.clear();
+            }
             _ => match crate::commands::run(name, &args) {
                 Ok(text) => {
                     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
@@ -141,23 +147,35 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                 }
                 if app.cmd_focus {
                     match k.code {
-                        KeyCode::Esc => { app.cmd_focus = false; app.cmd_line.clear(); }
+                        KeyCode::Esc => {
+                            app.cmd_focus = false;
+                            app.cmd_line.clear();
+                        }
                         KeyCode::Enter => {
                             let input = app.cmd_line.clone();
                             // ':' was consumed to enter command mode, so the
                             // line itself never contains the leading colon.
-                            if input.trim() == "q" || input.trim() == "quit" { return Ok(()); }
+                            if input.trim() == "q" || input.trim() == "quit" {
+                                return Ok(());
+                            }
                             app.run_command(&input);
                         }
-                        KeyCode::Backspace => { app.cmd_line.pop(); }
-                        KeyCode::Char(c) => { app.cmd_line.push(c); }
+                        KeyCode::Backspace => {
+                            app.cmd_line.pop();
+                        }
+                        KeyCode::Char(c) => {
+                            app.cmd_line.push(c);
+                        }
                         _ => {}
                     }
                     continue;
                 }
                 match k.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    KeyCode::Char(':') => { app.cmd_focus = true; app.cmd_line.clear(); }
+                    KeyCode::Char(':') => {
+                        app.cmd_focus = true;
+                        app.cmd_line.clear();
+                    }
                     KeyCode::Char('r') => {
                         app.refresh();
                         app.message = "refreshed".into();
@@ -174,9 +192,18 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                             app.refresh();
                         }
                     }
-                    KeyCode::Char('1') => { app.tab = Tab::Disks; app.refresh(); }
-                    KeyCode::Char('2') => { app.tab = Tab::System; app.refresh(); }
-                    KeyCode::Char('3') => { app.tab = Tab::Procs; app.refresh(); }
+                    KeyCode::Char('1') => {
+                        app.tab = Tab::Disks;
+                        app.refresh();
+                    }
+                    KeyCode::Char('2') => {
+                        app.tab = Tab::System;
+                        app.refresh();
+                    }
+                    KeyCode::Char('3') => {
+                        app.tab = Tab::Procs;
+                        app.refresh();
+                    }
                     KeyCode::Char('4') => {
                         if !app.stats.is_empty() {
                             app.selected = (app.selected + 1) % app.stats.len();
@@ -204,19 +231,39 @@ fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let show_output = !app.cmd_output.is_empty() || app.cmd_focus;
     let constraints: Vec<Constraint> = if show_output {
-        vec![Constraint::Length(1), Constraint::Percentage(35), Constraint::Percentage(35), Constraint::Length(1)]
+        vec![
+            Constraint::Length(1),
+            Constraint::Percentage(35),
+            Constraint::Percentage(35),
+            Constraint::Length(1),
+        ]
     } else {
-        vec![Constraint::Length(1), Constraint::Percentage(60), Constraint::Percentage(35), Constraint::Length(1)]
+        vec![
+            Constraint::Length(1),
+            Constraint::Percentage(60),
+            Constraint::Percentage(35),
+            Constraint::Length(1),
+        ]
     };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
 
-    let tab_name = match app.tab { Tab::Disks => "1 Disks", Tab::System => "2 System", Tab::Procs => "3 Processes" };
+    let tab_name = match app.tab {
+        Tab::Disks => "1 Disks",
+        Tab::System => "2 System",
+        Tab::Procs => "3 Processes",
+    };
     f.render_widget(
-        Paragraph::new(format!("nodewatch · {tab_name}   (1 disks · 2 system · 3 procs)"))
-            .style(Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)),
+        Paragraph::new(format!(
+            "nodewatch · {tab_name}   (1 disks · 2 system · 3 procs)"
+        ))
+        .style(
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .fg(Color::Cyan),
+        ),
         chunks[0],
     );
 
@@ -226,7 +273,11 @@ fn draw(f: &mut Frame, app: &App) {
             Tab::System => draw_system(f, app, chunks[1]),
             Tab::Procs => draw_procs(f, app, chunks[1], chunks[1]),
         }
-        let items: Vec<ListItem> = app.cmd_output.iter().map(|l| ListItem::new(l.clone())).collect();
+        let items: Vec<ListItem> = app
+            .cmd_output
+            .iter()
+            .map(|l| ListItem::new(l.clone()))
+            .collect();
         f.render_widget(
             List::new(items).block(Block::default().borders(Borders::ALL).title(" output ")),
             chunks[2],
@@ -242,7 +293,10 @@ fn draw(f: &mut Frame, app: &App) {
     let footer = if app.cmd_focus {
         format!(":{}", app.cmd_line)
     } else {
-        format!(": command · q quit · r refresh · j/k select · {interval}s auto-refresh", interval = app.interval.as_secs())
+        format!(
+            ": command · q quit · r refresh · j/k select · {interval}s auto-refresh",
+            interval = app.interval.as_secs()
+        )
     };
     f.render_widget(
         Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
@@ -256,7 +310,9 @@ fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect
     for (i, st) in app.stats.iter().enumerate() {
         let sel = i == app.selected;
         let style = if sel {
-            Style::default().add_modifier(Modifier::BOLD).fg(Color::Cyan)
+            Style::default()
+                .add_modifier(Modifier::BOLD)
+                .fg(Color::Cyan)
         } else {
             Style::default()
         };
@@ -266,7 +322,11 @@ fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect
         ]));
     }
     f.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" drives (j/k select) ")),
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" drives (j/k select) "),
+        ),
         top_area,
     );
 
@@ -290,32 +350,71 @@ fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect
 
 fn draw_system(f: &mut Frame, app: &App, area: Rect) {
     let Some(sys) = &app.sys else {
-        f.render_widget(Paragraph::new("collecting…").block(Block::default().borders(Borders::ALL)), area);
+        f.render_widget(
+            Paragraph::new("collecting…").block(Block::default().borders(Borders::ALL)),
+            area,
+        );
         return;
     };
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(format!("{}  ·  {}  ·  kernel {}  ·  up {}", sys.hostname, sys.os, sys.kernel, crate::system::fmt_uptime(sys.uptime_secs))));
-    lines.push(Line::from(format!("load {:>5.2} {:>5.2} {:>5.2}", sys.load[0], sys.load[1], sys.load[2])));
-    lines.push(Line::from(format!("CPU {}  {} cores / {} threads  (max {:.0} MHz, since-boot usage {:.0}%)", sys.cpu.model, sys.cpu.cores, sys.cpu.threads, sys.cpu.max_mhz, sys.cpu.usage_pct)));
+    lines.push(Line::from(format!(
+        "{}  ·  {}  ·  kernel {}  ·  up {}",
+        sys.hostname,
+        sys.os,
+        sys.kernel,
+        crate::system::fmt_uptime(sys.uptime_secs)
+    )));
+    lines.push(Line::from(format!(
+        "load {:>5.2} {:>5.2} {:>5.2}",
+        sys.load[0], sys.load[1], sys.load[2]
+    )));
+    lines.push(Line::from(format!(
+        "CPU {}  {} cores / {} threads  (max {:.0} MHz, since-boot usage {:.0}%)",
+        sys.cpu.model, sys.cpu.cores, sys.cpu.threads, sys.cpu.max_mhz, sys.cpu.usage_pct
+    )));
     for (zone, t) in &sys.temps {
         lines.push(Line::from(format!("temp {zone}: {t:.0}°C")));
     }
-    lines.push(Line::from(format!("RAM  {} used / {} total  (free {}, avail {}, cache {})",
-        crate::disk::human(sys.mem.used), crate::disk::human(sys.mem.total), crate::disk::human(sys.mem.free), crate::disk::human(sys.mem.available), crate::disk::human(sys.mem.cached))));
+    lines.push(Line::from(format!(
+        "RAM  {} used / {} total  (free {}, avail {}, cache {})",
+        crate::disk::human(sys.mem.used),
+        crate::disk::human(sys.mem.total),
+        crate::disk::human(sys.mem.free),
+        crate::disk::human(sys.mem.available),
+        crate::disk::human(sys.mem.cached)
+    )));
     if sys.swap.total > 0 {
-        lines.push(Line::from(format!("SWAP {} used / {} total", crate::disk::human(sys.swap.used), crate::disk::human(sys.swap.total))));
+        lines.push(Line::from(format!(
+            "SWAP {} used / {} total",
+            crate::disk::human(sys.swap.used),
+            crate::disk::human(sys.swap.total)
+        )));
     }
     lines.push(Line::from(""));
     lines.push(Line::from("devices:"));
     for d in &sys.devices {
-        lines.push(Line::from(format!("  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
-            d.name, crate::disk::human(d.size_bytes), d.transport, d.model, d.serial, d.wear_label(), d.temp_label())));
+        lines.push(Line::from(format!(
+            "  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
+            d.name,
+            crate::disk::human(d.size_bytes),
+            d.transport,
+            d.model,
+            d.serial,
+            d.wear_label(),
+            d.temp_label()
+        )));
     }
     lines.push(Line::from(""));
     lines.push(Line::from("disk IO (since boot):"));
     for io in &app.ios {
-        lines.push(Line::from(format!("  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
-            io.device, crate::disk::human(io.read_bytes), crate::disk::human(io.write_bytes), io.reads, io.writes)));
+        lines.push(Line::from(format!(
+            "  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
+            io.device,
+            crate::disk::human(io.read_bytes),
+            crate::disk::human(io.write_bytes),
+            io.reads,
+            io.writes
+        )));
     }
     f.render_widget(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" system ")),
@@ -327,11 +426,24 @@ fn draw_procs(f: &mut Frame, app: &App, top_area: Rect, _bottom: Rect) {
     let items: Vec<ListItem> = app
         .procs
         .iter()
-        .map(|p| ListItem::new(format!("{:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
-            p.pid, p.cpu_pct, p.mem_pct, crate::disk::human(p.rss_kb * 1024), p.name, p.state)))
+        .map(|p| {
+            ListItem::new(format!(
+                "{:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
+                p.pid,
+                p.cpu_pct,
+                p.mem_pct,
+                crate::disk::human(p.rss_kb * 1024),
+                p.name,
+                p.state
+            ))
+        })
         .collect();
     f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(" top processes (by lifetime CPU) ")),
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" top processes (by lifetime CPU) "),
+        ),
         top_area,
     );
 }

@@ -27,7 +27,9 @@ pub struct MountStat {
 impl MountStat {
     #[allow(dead_code)]
     pub fn used_pct(&self) -> f64 {
-        if self.size == 0 { return 0.0; }
+        if self.size == 0 {
+            return 0.0;
+        }
         self.used as f64 / self.size as f64 * 100.0
     }
 }
@@ -103,10 +105,17 @@ mod tests {
     use super::*;
     #[test]
     fn diff_detects_growth() {
-        let mk = |used: u64| Snapshot { ts: 0, mounts: vec![MountStat {
-            device: "d".into(), mountpoint: "/x".into(), size: 100, used,
-            inodes_used: 0, inodes: 1,
-        }]};
+        let mk = |used: u64| Snapshot {
+            ts: 0,
+            mounts: vec![MountStat {
+                device: "d".into(),
+                mountpoint: "/x".into(),
+                size: 100,
+                used,
+                inodes_used: 0,
+                inodes: 1,
+            }],
+        };
         let d = diff(&mk(10), &mk(25));
         assert_eq!(d, vec![("/x".to_string(), 15)]);
     }
