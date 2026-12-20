@@ -48,8 +48,14 @@ pub fn candidates() -> Vec<Candidate> {
                 continue;
             }
             let path = e.path();
-            let Ok(md) = fs::metadata(&path) else { continue };
-            let Ok(age) = SystemTime::now().duration_since(md.modified().unwrap_or(SystemTime::UNIX_EPOCH)) else { continue };
+            let Ok(md) = fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(age) =
+                SystemTime::now().duration_since(md.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+            else {
+                continue;
+            };
             if age > max_age {
                 let bytes = dir_size(&path);
                 out.push(Candidate {
@@ -107,7 +113,9 @@ pub fn apply(c: &Candidate) -> Result<u64> {
             Ok(c.bytes)
         }
         Action::DockerBuilderPrune => {
-            let st = Command::new("docker").args(["builder", "prune", "-f"]).status()?;
+            let st = Command::new("docker")
+                .args(["builder", "prune", "-f"])
+                .status()?;
             if !st.success() {
                 bail!("docker builder prune failed");
             }
@@ -117,17 +125,23 @@ pub fn apply(c: &Candidate) -> Result<u64> {
 }
 
 fn which(prog: &str) -> bool {
-    Command::new("which").arg(prog).output().map(|o| o.status.success()).unwrap_or(false)
+    Command::new("which")
+        .arg(prog)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 pub fn dir_size(p: &Path) -> u64 {
     let mut total: u64 = 0;
-    for e in walkdir::WalkDir::new(p).follow_links(false) {
-        if let Ok(e) = e {
-            if e.file_type().is_file() {
-                if let Ok(md) = e.metadata() {
-                    total += md.len();
-                }
+    for e in walkdir::WalkDir::new(p)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if e.file_type().is_file() {
+            if let Ok(md) = e.metadata() {
+                total += md.len();
             }
         }
     }
@@ -136,7 +150,11 @@ pub fn dir_size(p: &Path) -> u64 {
 
 fn fmt_age(d: Duration) -> String {
     let h = d.as_secs() / 3600;
-    if h >= 24 { format!("{}d {}h", h / 24, h % 24) } else { format!("{h}h") }
+    if h >= 24 {
+        format!("{}d {}h", h / 24, h % 24)
+    } else {
+        format!("{h}h")
+    }
 }
 
 #[cfg(test)]
@@ -145,8 +163,16 @@ mod tests {
     #[test]
     fn candidates_never_include_git() {
         for c in candidates() {
-            assert!(!c.path.contains("/.git"), "candidate touches .git: {}", c.path);
-            assert!(!c.path.contains("node_modules"), "candidate touches node_modules: {}", c.path);
+            assert!(
+                !c.path.contains("/.git"),
+                "candidate touches .git: {}",
+                c.path
+            );
+            assert!(
+                !c.path.contains("node_modules"),
+                "candidate touches node_modules: {}",
+                c.path
+            );
         }
     }
     #[test]

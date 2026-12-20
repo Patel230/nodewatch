@@ -1,9 +1,12 @@
 mod commands;
 mod disk;
-mod system;
+mod doctor;
+mod io;
 mod prune;
 mod render;
+mod smart;
 mod state;
+mod system;
 mod tui;
 mod writers;
 
@@ -67,6 +70,12 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         procs: usize,
     },
+    /// SMART health for all block devices (needs root for most drives).
+    Smart,
+    /// Health checks: disk/inode/temp/swap/load thresholds. Exit 2 on crit, 1 on warn.
+    Doctor,
+    /// Disk I/O rates over a 1s sample.
+    Io,
     /// Interactive TUI dashboard.
     Watch {
         /// Refresh interval in seconds.
@@ -94,6 +103,9 @@ fn run() -> Result<()> {
         Cmd::Prune { apply } => cmd_prune(apply),
         Cmd::History { last } => cmd_history(last),
         Cmd::Sys { json, procs } => cmd_sys(json, procs),
+        Cmd::Smart => cmd_smart(),
+        Cmd::Doctor => cmd_doctor(),
+        Cmd::Io => cmd_io(),
         Cmd::Watch { interval } => tui::run(interval),
     }
 }
@@ -103,7 +115,10 @@ fn cmd_status(json: bool, no_record: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&stats)?);
     } else {
-        println!("{:<28} {:>10} / {:>10}  {:<22} {:>5}  inodes {:>6}", "MOUNT", "USED", "SIZE", "BAR", "USE%", "INODE%");
+        println!(
+            "{:<28} {:>10} / {:>10}  {:<22} {:>5}  inodes {:>6}",
+            "MOUNT", "USED", "SIZE", "BAR", "USE%", "INODE%"
+        );
         for st in &stats {
             println!("{}", render::gauge_line(st));
         }
@@ -131,7 +146,10 @@ fn cmd_status(json: bool, no_record: bool) -> Result<()> {
 fn cmd_scan(mount: Option<&str>, top: usize, files: usize) -> Result<()> {
     let targets: Vec<String> = match mount {
         Some(m) => vec![m.to_string()],
-        None => disk::all_stats()?.into_iter().map(|s| s.mount.mountpoint).collect(),
+        None => disk::all_stats()?
+            .into_iter()
+            .map(|s| s.mount.mountpoint)
+            .collect(),
     };
     for t in &targets {
         println!("== {t} ==");
@@ -151,13 +169,21 @@ fn cmd_scan(mount: Option<&str>, top: usize, files: usize) -> Result<()> {
 fn cmd_writers(mount: Option<&str>) -> Result<()> {
     let targets: Vec<String> = match mount {
         Some(m) => vec![m.to_string()],
-        None => disk::all_stats()?.into_iter().map(|s| s.mount.mountpoint).collect(),
+        None => disk::all_stats()?
+            .into_iter()
+            .map(|s| s.mount.mountpoint)
+            .collect(),
     };
     for t in &targets {
         let ws = writers::writers_for(t)?;
         println!("== {t}: {} writers ==", ws.len());
         for w in ws.iter().take(15) {
-            println!("  pid {:>7}  {:>4} files  {}", w.pid, w.files, truncate(&w.cmd, 110));
+            println!(
+                "  pid {:>7}  {:>4} files  {}",
+                w.pid,
+                w.files,
+                truncate(&w.cmd, 110)
+            );
             println!("      e.g. {}", truncate(&w.sample, 110));
         }
         if ws.len() > 15 {
@@ -178,7 +204,11 @@ fn cmd_prune(apply: bool) -> Result<()> {
         println!("{:>10}  {}  {}", human(c.bytes), c.label(), c.desc);
         total += c.bytes;
     }
-    println!("\n{} candidates, ~{} reclaimable", cands.len(), human(total));
+    println!(
+        "\n{} candidates, ~{} reclaimable",
+        cands.len(),
+        human(total)
+    );
     if !apply {
         println!("dry-run — re-run with --apply to delete");
         return Ok(());
@@ -202,37 +232,144 @@ fn cmd_sys(json: bool, procs: usize) -> Result<()> {
     if json {
         let mut v = serde_json::to_value(&info)?;
         if let Some(m) = v.as_object_mut() {
-            m.insert("processes".into(), serde_json::to_value(system::top_processes(procs)?).unwrap_or_default());
-            m.insert("disk_io".into(), serde_json::to_value(system::disk_io()).unwrap_or_default());
+            m.insert(
+                "processes".into(),
+                serde_json::to_value(system::top_processes(procs)?).unwrap_or_default(),
+            );
+            m.insert(
+                "disk_io".into(),
+                serde_json::to_value(system::disk_io()).unwrap_or_default(),
+            );
         }
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
-    println!("{}  ·  {}  ·  kernel {}  ·  up {}", info.hostname, info.os, info.kernel, system::fmt_uptime(info.uptime_secs));
+    println!(
+        "{}  ·  {}  ·  kernel {}  ·  up {}",
+        info.hostname,
+        info.os,
+        info.kernel,
+        system::fmt_uptime(info.uptime_secs)
+    );
     println!("load {:>5.2} {:>5.2} {:>5.2}   CPU {}  {} cores / {} threads  (max {:.0} MHz, avg usage since boot {:.0}%)",
         info.load[0], info.load[1], info.load[2], info.cpu.model, info.cpu.cores, info.cpu.threads, info.cpu.max_mhz, info.cpu.usage_pct);
     if let Some(t) = info.temps.first() {
         println!("temp: {} {:.0}°C", t.0, t.1);
     }
-    println!("RAM  {} used / {} total  (free {}, avail {}, cache {})",
-        disk::human(info.mem.used), disk::human(info.mem.total), disk::human(info.mem.free), disk::human(info.mem.available), disk::human(info.mem.cached));
+    println!(
+        "RAM  {} used / {} total  (free {}, avail {}, cache {})",
+        disk::human(info.mem.used),
+        disk::human(info.mem.total),
+        disk::human(info.mem.free),
+        disk::human(info.mem.available),
+        disk::human(info.mem.cached)
+    );
     if info.swap.total > 0 {
-        println!("SWAP {} used / {} total", disk::human(info.swap.used), disk::human(info.swap.total));
+        println!(
+            "SWAP {} used / {} total",
+            disk::human(info.swap.used),
+            disk::human(info.swap.total)
+        );
     }
     println!("-- devices --");
     for d in &info.devices {
-        println!("  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
-            d.name, disk::human(d.size_bytes), d.transport, d.model, d.serial, d.wear_label(), d.temp_label());
+        println!(
+            "  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
+            d.name,
+            disk::human(d.size_bytes),
+            d.transport,
+            d.model,
+            d.serial,
+            d.wear_label(),
+            d.temp_label()
+        );
     }
     println!("-- disk IO (since boot) --");
     for io in system::disk_io() {
-        println!("  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
-            io.device, disk::human(io.read_bytes), disk::human(io.write_bytes), io.reads, io.writes);
+        println!(
+            "  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
+            io.device,
+            disk::human(io.read_bytes),
+            disk::human(io.write_bytes),
+            io.reads,
+            io.writes
+        );
     }
     println!("-- top processes --");
     for p in system::top_processes(procs)? {
-        println!("  {:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
-            p.pid, p.cpu_pct, p.mem_pct, disk::human(p.rss_kb * 1024), p.name, p.state);
+        println!(
+            "  {:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
+            p.pid,
+            p.cpu_pct,
+            p.mem_pct,
+            disk::human(p.rss_kb * 1024),
+            p.name,
+            p.state
+        );
+    }
+    Ok(())
+}
+
+fn cmd_smart() -> Result<()> {
+    let infos = smart::all();
+    if infos.is_empty() {
+        println!("smartctl not installed — install smartmontools for SMART health");
+        return Ok(());
+    }
+    for info in &infos {
+        println!(
+            "{:<12} {:<10} temp={}  wear={}  power-on-hours={}  ({})",
+            info.device,
+            info.label(),
+            info.temperature_c
+                .map(|t| format!("{t:.0}°C"))
+                .unwrap_or_else(|| "--".into()),
+            info.wear_pct
+                .map(|w| format!("{w}%"))
+                .unwrap_or_else(|| "--".into()),
+            info.power_on_hours
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "--".into()),
+            info.raw
+        );
+    }
+    Ok(())
+}
+
+fn cmd_doctor() -> Result<()> {
+    let checks = doctor::run(doctor::Thresholds::default());
+    for c in &checks {
+        let tag = match c.severity {
+            doctor::Severity::Ok => " OK ",
+            doctor::Severity::Warn => "WARN",
+            doctor::Severity::Crit => "CRIT",
+        };
+        println!("[{tag}] {:<28} {}", c.name, c.detail);
+    }
+    let n_crit = checks
+        .iter()
+        .filter(|c| c.severity == doctor::Severity::Crit)
+        .count();
+    let n_warn = checks
+        .iter()
+        .filter(|c| c.severity == doctor::Severity::Warn)
+        .count();
+    println!(
+        "{} checks: {} ok, {} warn, {} crit",
+        checks.len(),
+        checks.len() - n_warn - n_crit,
+        n_warn,
+        n_crit
+    );
+    std::process::exit(doctor::exit_code(&checks));
+}
+
+fn cmd_io() -> Result<()> {
+    for r in io::sample_rates(std::time::Duration::from_secs(1)) {
+        println!(
+            "{:<10} {:>9.1} KiB/s read  {:>9.1} KiB/s write  ({} r/s, {} w/s)",
+            r.device, r.read_kbs, r.write_kbs, r.reads_per_sec as u64, r.writes_per_sec as u64
+        );
     }
     Ok(())
 }
@@ -245,7 +382,15 @@ fn cmd_history(last: Option<usize>) -> Result<()> {
     }
     if let Some(n) = last {
         for s in snaps.iter().rev().take(n) {
-            println!("{}  {}", s.ts, s.mounts.iter().map(|m| format!("{}:{}", m.mountpoint, human(m.used))).collect::<Vec<_>>().join("  "));
+            println!(
+                "{}  {}",
+                s.ts,
+                s.mounts
+                    .iter()
+                    .map(|m| format!("{}:{}", m.mountpoint, human(m.used)))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            );
         }
         return Ok(());
     }

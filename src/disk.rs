@@ -37,6 +37,7 @@ impl Stats {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn scan() -> Result<Vec<Mount>> {
     let data = fs::read_to_string("/proc/self/mounts").context("reading /proc/self/mounts")?;
     let mut seen = std::collections::HashSet::new();
@@ -50,7 +51,10 @@ pub fn scan() -> Result<Vec<Mount>> {
         if !dev.starts_with("/dev/") {
             continue;
         }
-        if matches!(fst, "tmpfs" | "squashfs" | "devtmpfs" | "efivarfs" | "overlay") {
+        if matches!(
+            fst,
+            "tmpfs" | "squashfs" | "devtmpfs" | "efivarfs" | "overlay"
+        ) {
             continue;
         }
         if !seen.insert(format!("{dev}|{mp}")) {
@@ -61,6 +65,23 @@ pub fn scan() -> Result<Vec<Mount>> {
             mountpoint: unescape(mp),
             fstype: fst.to_string(),
             options: opts.to_string(),
+        });
+    }
+    out.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+    Ok(out)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn scan() -> Result<Vec<Mount>> {
+    // macOS / Windows: enumerate via sysinfo disks.
+    let mut out = Vec::new();
+    let mut disks = sysinfo::Disks::new_with_refreshed_list();
+    for d in disks.list() {
+        out.push(Mount {
+            device: d.name().to_string_lossy().into_owned(),
+            mountpoint: d.mount_point().to_string_lossy().into_owned(),
+            fstype: d.file_system().to_string_lossy().into_owned(),
+            options: String::new(),
         });
     }
     out.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
@@ -93,6 +114,8 @@ fn unescape(s: &str) -> String {
     out
 }
 
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // statvfs field widths differ (u32 on macOS, u64 on Linux)
 pub fn stat(m: &Mount) -> Result<Stats> {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     let cpath = std::ffi::CString::new(m.mountpoint.as_str())
@@ -109,6 +132,21 @@ pub fn stat(m: &Mount) -> Result<Stats> {
         avail: st.f_bavail as u64 * bsize,
         inodes: st.f_files as u64,
         inodes_used: (st.f_files - st.f_ffree) as u64,
+    })
+}
+
+/// Non-Unix fallback: statvfs is unavailable; report a zero-usage placeholder
+/// so the TUI still lists the mount. (Windows/macOS get full values via the
+/// `sysinfo` backend in system.rs; disk gauges there are best-effort.)
+#[cfg(not(unix))]
+pub fn stat(m: &Mount) -> Result<Stats> {
+    Ok(Stats {
+        mount: m.clone(),
+        size: 0,
+        used: 0,
+        avail: 0,
+        inodes: 0,
+        inodes_used: 0,
     })
 }
 
