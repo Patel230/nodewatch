@@ -91,6 +91,10 @@ struct Server<W: Write + Send + 'static> {
     busy: AtomicUsize,
     /// Deletions in progress; these are never cut off.
     deleting: AtomicUsize,
+    /// Ids this session has planned (via plan_cleanup). apply_cleanup
+    /// only deletes ids that were planned first, so a model cannot
+    /// jump from list_cleanup straight to deletion.
+    planned: Mutex<std::collections::HashSet<String>>,
     closing: AtomicBool,
     scans: AtomicUsize,
 }
@@ -105,6 +109,7 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W, all
         running: Mutex::new(HashMap::new()),
         busy: AtomicUsize::new(0),
         deleting: AtomicUsize::new(0),
+        planned: Mutex::new(std::collections::HashSet::new()),
         closing: AtomicBool::new(false),
         scans: AtomicUsize::new(0),
     });
@@ -532,6 +537,33 @@ impl<W: Write + Send + 'static> Server<W> {
                 },
                 None,
             ),
+            "plan_cleanup" => {
+                // Dry-run: re-list and return exactly what would be
+                // deleted, recording the ids in this session's
+                // allowlist. Deletes nothing.
+                let ids: Vec<String> = args["ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                let cands = prune::candidates(cancel);
+                let selected = prune::select(cands, &ids).map_err(|id| {
+                    format!("Nothing planned: {id} is not listed. Call list_cleanup again.")
+                })?;
+                let total: u64 = selected.iter().filter_map(|c| c.bytes).sum();
+                {
+                    let mut planned = self.planned.lock().unwrap();
+                    for c in &selected {
+                        planned.insert(c.id.clone());
+                    }
+                }
+                return Ok(json!({
+                    "planned": selected,
+                    "total_bytes": total,
+                    "next": "Show the user these ids, sizes and consequences and get agreement, then call apply_cleanup with the same ids and confirm: true.",
+                }));
+            }
             "apply_cleanup" => {
                 let work = || self.apply_cleanup(args, cancel);
                 let started = Instant::now();
@@ -616,6 +648,23 @@ impl<W: Write + Send + 'static> Server<W> {
                 "This server is read-only and deleted nothing. The user can run: nodewatch prune --apply {}",
                 flags.join(" ")
             ));
+        }
+        // Plan first, confirm second: an id must have been returned by
+        // plan_cleanup in this session, and the caller must confirm.
+        if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+            return Err(
+                "Nothing deleted: confirm is not true. Call plan_cleanup, show the user the plan, \
+                 and only then call apply_cleanup with confirm: true."
+                    .into(),
+            );
+        }
+        {
+            let planned = self.planned.lock().unwrap();
+            if let Some(id) = ids.iter().find(|id| !planned.contains(*id)) {
+                return Err(format!(
+                    "Nothing deleted: {id} was not planned this session. Call plan_cleanup first."
+                ));
+            }
         }
         // Anything can change between listing and deleting, so list again.
         let cands = prune::select(prune::candidates(cancel), &ids).map_err(|id| {
@@ -902,6 +951,13 @@ fn tools(allow_prune: bool) -> Vec<Value> {
             &[],
         ),
         read(
+            "plan_cleanup",
+            "Plan cleanup (dry-run)",
+            "Dry-run: returns the exact items apply_cleanup would delete and records them for this session. Deletes nothing. Call before apply_cleanup; the user must agree to these ids first.",
+            json!({ "ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 20 } }),
+            &["ids"],
+        ),
+        read(
             "forecast",
             "Disk forecasts and baselines",
             "Least-squares days-until-full per drive (only when r² >= 0.85 over >= 3 snapshots spanning >= 6h), plus 7-day median and MAD baselines for load, CPU and memory. Empty forecasts mean not enough history yet — not that drives are safe.",
@@ -913,7 +969,7 @@ fn tools(allow_prune: bool) -> Vec<Value> {
         out.push(json!({
             "name": "apply_cleanup",
             "title": "Delete listed items",
-            "description": "Permanently delete items from list_cleanup, by id. First show the user the ids, sizes and consequences, and get their agreement to exactly these. Items in use are skipped, with the reason in message. If this call times out, ~/.local/state/nodewatch/prune.jsonl says what was deleted.",
+            "description": "Permanently delete items planned with plan_cleanup, by id. Requires confirm: true after the user agrees to exactly these ids. Items in use are skipped, with the reason in message. If this call times out, ~/.local/state/nodewatch/prune.jsonl says what was deleted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -922,10 +978,14 @@ fn tools(allow_prune: bool) -> Vec<Value> {
                         "items": { "type": "string" },
                         "minItems": 1,
                         "maxItems": 20,
-                        "description": "Ids exactly as list_cleanup gave them",
-                    }
+                        "description": "Ids exactly as plan_cleanup returned them",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "True only after the user agreed to exactly these ids",
+                    },
                 },
-                "required": ["ids"],
+                "required": ["ids", "confirm"],
                 "additionalProperties": false,
             },
             "annotations": {
@@ -998,6 +1058,7 @@ mod tests {
             running: Mutex::new(HashMap::new()),
             busy: AtomicUsize::new(0),
             deleting: AtomicUsize::new(0),
+            planned: Mutex::new(std::collections::HashSet::new()),
             closing: AtomicBool::new(false),
             scans: AtomicUsize::new(0),
         })
