@@ -407,7 +407,11 @@ impl<W: Write + Send + 'static> Server<W> {
         // tool_defs omits apply_cleanup when read-only. Unknown names are
         // protocol errors; apply_cleanup on a read-only server is a
         // fixable mistake, so it gets the same friendly result as before.
-        if !self.allow_prune && name == "apply_cleanup" {
+        if !self.allow_prune
+            && (name == "apply_cleanup"
+                || name == "quarantine_cleanup"
+                || name == "restore_quarantine")
+        {
             let ids: Vec<String> = params["arguments"]["ids"]
                 .as_array()
                 .into_iter()
@@ -567,13 +571,46 @@ impl<W: Write + Send + 'static> Server<W> {
                 }));
             }
             "apply_cleanup" => {
-                let work = || self.apply_cleanup(args, cancel);
+                let work = || self.apply_cleanup(args, cancel, false);
                 let started = Instant::now();
                 let status = || (started.elapsed().as_secs(), "deleting".to_string());
                 return match progress_token {
                     Some(token) => self.with_progress(token, status, cancel, work),
                     None => work(),
                 };
+            }
+            "quarantine_cleanup" => {
+                // Same plan/confirm gate as apply_cleanup, but moves
+                // StaleTmp items into quarantine instead of deleting.
+                let work = || self.apply_cleanup(args, cancel, true);
+                let started = Instant::now();
+                let status = || (started.elapsed().as_secs(), "quarantining".to_string());
+                return match progress_token {
+                    Some(token) => self.with_progress(token, status, cancel, work),
+                    None => work(),
+                };
+            }
+            "list_quarantine" => {
+                let dir = crate::state::quarantine_dir().map_err(|e| format!("{e:#}"))?;
+                let mut names: Vec<String> = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect();
+                names.sort();
+                return Ok(json!({ "quarantined": names }));
+            }
+            "restore_quarantine" => {
+                let name = args["name"].as_str().unwrap_or_default();
+                let dest = crate::state::restore(name).map_err(|e| format!("{e:#}"))?;
+                let _ = crate::state::append_prune(&serde_json::json!({
+                    "time": crate::when::rfc3339(crate::state::now_unix()),
+                    "caller": "mcp",
+                    "event": "restored",
+                    "item": { "name": name, "to": dest.to_string_lossy() },
+                }));
+                return Ok(json!({ "restored": dest.to_string_lossy() }));
             }
             _ => return Err(format!("{name} is not implemented")),
         };
@@ -634,6 +671,7 @@ impl<W: Write + Send + 'static> Server<W> {
         &self,
         args: &Map<String, Value>,
         cancel: &AtomicBool,
+        quarantine: bool,
     ) -> Result<Value, String> {
         let ids: Vec<String> = args["ids"]
             .as_array()
@@ -687,7 +725,7 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         let stop = AtomicBool::new(ended());
         let applied = std::thread::scope(|s| {
-            let work = s.spawn(|| prune::apply_all(&cands, Caller::Mcp, &stop, false));
+            let work = s.spawn(|| prune::apply_all(&cands, Caller::Mcp, &stop, quarantine));
             while !work.is_finished() {
                 stop.store(ended(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(5));
@@ -838,6 +876,7 @@ fn check_args(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
                         && a.iter().all(Value::is_string)
                 })
             }
+            Some("boolean") => v.is_boolean(),
             _ => false,
         };
         if !ok {
@@ -998,7 +1037,64 @@ fn tools(allow_prune: bool) -> Vec<Value> {
             },
             "_meta": { "anthropic/requiresUserInteraction": true },
         }));
+        out.push(json!({
+            "name": "quarantine_cleanup",
+            "title": "Quarantine listed items",
+            "description": "Move items planned with plan_cleanup into quarantine instead of deleting them, by id. Requires confirm: true after the user agrees to exactly these ids. Only stale /tmp entries move; other items are skipped. Restorable with restore_quarantine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "Ids exactly as plan_cleanup returned them",
+                    },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "True only after the user agreed to exactly these ids",
+                    },
+                },
+                "required": ["ids", "confirm"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+            "_meta": { "anthropic/requiresUserInteraction": true },
+        }));
+        out.push(json!({
+            "name": "restore_quarantine",
+            "title": "Restore a quarantined item",
+            "description": "Move a quarantined item back to its original /tmp location. Refuses if the original path exists again. Takes the quarantine name from list_quarantine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Quarantine name from list_quarantine" },
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+            "_meta": { "anthropic/requiresUserInteraction": true },
+        }));
     }
+    out.push(json!({
+        "name": "list_quarantine",
+        "title": "List quarantined items",
+        "description": "Names of items moved into quarantine by quarantine_cleanup. Takes no arguments.",
+        "inputSchema": { "type": "object", "additionalProperties": false },
+        "annotations": { "readOnlyHint": true, "openWorldHint": false },
+    }));
     out
 }
 
@@ -1289,7 +1385,9 @@ mod tests {
         assert!(names(true).contains(&"apply_cleanup".to_string()));
         for t in tools(true) {
             let reads = t["annotations"]["readOnlyHint"] == true;
-            assert_eq!(reads, t["name"] != "apply_cleanup");
+            let write_tool = ["apply_cleanup", "quarantine_cleanup", "restore_quarantine"]
+                .contains(&t["name"].as_str().unwrap());
+            assert_eq!(reads, !write_tool, "{}", t["name"]);
             assert_eq!(t["inputSchema"]["type"], "object");
         }
         let call = |ids: Value, allow| {
