@@ -3,13 +3,13 @@
 //! drives now with the snapshot nearest to the time asked about.
 
 use crate::disk::Stats;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -75,7 +75,14 @@ impl Snapshot {
 
 pub fn state_dir() -> PathBuf {
     if cfg!(test) {
-        // Tests must not write to the user's own history.
+        // Tests must not write to the user's own history. A test can
+        // point at a same-filesystem dir (e.g. under /tmp) with
+        // NODEWATCH_TEST_STATE, so quarantine renames stay valid.
+        if let Some(x) = std::env::var_os("NODEWATCH_TEST_STATE").map(PathBuf::from) {
+            if x.is_absolute() {
+                return x;
+            }
+        }
         return PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-state");
     }
     // The specification says to ignore a relative path, and an empty one.
@@ -163,6 +170,35 @@ pub fn append_snapshot(snap: &Snapshot) -> Result<()> {
 /// Keep a record of what was deleted, when, and through which interface.
 pub fn append_prune(entry: &impl Serialize) -> Result<()> {
     append("prune.jsonl", entry)
+}
+
+/// Where quarantined items wait, in the state dir.
+pub fn quarantine_dir() -> Result<PathBuf> {
+    Ok(state_dir().join("quarantine"))
+}
+
+/// Restore a quarantined item by its quarantine name. Refuses when
+/// the original location exists again (never overwrite), or when
+/// the name is not a plain file name.
+pub fn restore(name: &str) -> Result<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        bail!("bad quarantine name");
+    }
+    let dir = quarantine_dir()?;
+    let src = dir.join(name);
+    if !src.exists() {
+        bail!("no quarantined item named {name}");
+    }
+    // The stored name is `<ts>-<original>`; restore to /tmp/<original>.
+    let Some(original) = name.split_once('-').map(|(_, rest)| rest) else {
+        bail!("quarantined item has no original name");
+    };
+    let dest = Path::new("/tmp").join(original);
+    if dest.exists() {
+        bail!("{} already exists again; not overwriting", dest.display());
+    }
+    fs::rename(&src, &dest)?;
+    Ok(dest)
 }
 
 /// Every snapshot, oldest first. Damaged lines are skipped.

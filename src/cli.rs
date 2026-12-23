@@ -116,6 +116,18 @@ Deletions are logged in ~/.local/state/nodewatch/prune.jsonl.")]
         /// Do not ask first.
         #[arg(long, requires = "apply")]
         yes: bool,
+        /// Move stale /tmp items into quarantine instead of deleting.
+        /// They can be restored with `nodewatch restore`.
+        #[arg(long, requires = "apply")]
+        quarantine: bool,
+        /// List quarantined items and exit.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Restore a quarantined item by its quarantine name.
+    Restore {
+        /// Quarantine name, as shown by `nodewatch prune --list`.
+        name: String,
     },
     /// How much each drive grew.
     #[command(after_help = "\

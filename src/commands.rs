@@ -95,7 +95,7 @@ pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
             Ok(Output::new(crate::net::text(&r), to_json(&r)))
         }
         Cmd::Guide => Ok(Output::new(GUIDE.into(), json!({ "guide": GUIDE }))),
-        Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } => {
+        Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } | Cmd::Restore { .. } => {
             Err(Failure::usage("this command only works from a shell"))
         }
     }

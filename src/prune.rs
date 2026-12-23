@@ -262,7 +262,16 @@ impl Applied {
 
 /// DELETES exactly the given candidates, one by one. Setting `cancel` lets
 /// the current one finish and leaves the rest.
-pub fn apply_all(cands: &[Candidate], caller: Caller, cancel: &AtomicBool) -> Applied {
+/// Apply candidates. When `quarantine` is set, `StaleTmp` entries are
+/// renamed into the state-dir quarantine instead of deleted, so they
+/// can be restored. Tool actions (go/docker) always delete: renaming
+/// their caches is not safe.
+pub fn apply_all(
+    cands: &[Candidate],
+    caller: Caller,
+    cancel: &AtomicBool,
+    quarantine: bool,
+) -> Applied {
     let free = |mount: &str| {
         crate::disk::all_stats()
             .unwrap_or_default()
@@ -302,8 +311,11 @@ pub fn apply_all(cands: &[Candidate], caller: Caller, cancel: &AtomicBool) -> Ap
             outcome.message = Some("cancelled before it was started".into());
         } else {
             // Logged first, so that being killed half-way leaves a trace.
-            log("started", serde_json::json!({ "id": c.id, "path": c.path }));
-            match apply(c, cancel) {
+            log(
+                "started",
+                serde_json::json!({ "id": c.id, "path": c.path, "quarantine": quarantine }),
+            );
+            match apply(c, cancel, quarantine) {
                 Ok(note) => {
                     outcome.deleted = true;
                     outcome.message = note;
@@ -345,8 +357,9 @@ impl std::fmt::Display for Partly {
     }
 }
 
-/// Delete one candidate if it is still safe to. Returns what the tool said.
-fn apply(c: &Candidate, cancel: &AtomicBool) -> Result<Option<String>> {
+/// Delete (or quarantine) one candidate if it is still safe to.
+/// Returns what the tool said.
+fn apply(c: &Candidate, cancel: &AtomicBool, quarantine: bool) -> Result<Option<String>> {
     match &c.action {
         Action::StaleTmp { max_age } => {
             let Some(path) = &c.path else {
@@ -401,6 +414,45 @@ fn apply(c: &Candidate, cancel: &AtomicBool) -> Result<Option<String>> {
                 != tree.root_id
             {
                 bail!("skipped: it changed while checking");
+            }
+            // Quarantine: rename the inspected root into the state
+            // dir, instead of deleting. Only same-filesystem renames
+            // work; a cross-device move would copy and lose identity.
+            if quarantine {
+                let qdir = crate::state::quarantine_dir()
+                    .map_err(|e| anyhow::anyhow!("quarantine unavailable: {e:#}"))?;
+                fs::create_dir_all(&qdir)?;
+                let dest = qdir.join(format!(
+                    "{}-{}",
+                    crate::state::now_unix(),
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "item".into())
+                ));
+                let same_dev = fs::metadata(p)
+                    .ok()
+                    .and_then(|m| file_id(&m))
+                    .zip(fs::metadata(&qdir).ok().and_then(|m| file_id(&m)))
+                    .is_some_and(|(a, b)| a.0 == b.0);
+                if !same_dev {
+                    bail!("skipped: quarantine is on another filesystem");
+                }
+                if fs::rename(p, &dest).is_err() {
+                    bail!("skipped: could not move it to quarantine");
+                }
+                // The rename must have taken the inspected inode.
+                if fs::symlink_metadata(&dest)
+                    .ok()
+                    .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+                    != tree.root_id
+                {
+                    bail!("skipped: quarantine move did not take the inspected item");
+                }
+                return Ok((unseen > 0)
+                    .then(|| {
+                        format!("{unseen} of your processes could not be checked for using it")
+                    })
+                    .map(|n| format!("{n}; quarantined to {}", dest.display())));
             }
             // Delete through a directory fd opened without following
             // symlinks: the path may be swapped after the checks above,
@@ -908,6 +960,7 @@ mod tests {
             apply(
                 &tmp_candidate("tmp:x", &self.0, age),
                 &AtomicBool::new(false),
+                false,
             )
             .err()
             .map(|e| format!("{e:#}"))
@@ -916,6 +969,30 @@ mod tests {
             let got = self.delete(Duration::ZERO).expect("was deleted");
             assert!(got.contains(why), "{got}");
             assert!(self.0.join("data/db").exists());
+        }
+
+        /// Quarantine instead of delete: renamed, same inode, restorable.
+        fn quarantine(&self) -> String {
+            let before =
+                file_id(&fs::symlink_metadata(&self.0).unwrap()).map(|(dev, ino, _)| (dev, ino));
+            let note = apply(
+                &tmp_candidate("tmp:x", &self.0, Duration::ZERO),
+                &AtomicBool::new(false),
+                true,
+            )
+            .unwrap();
+            assert!(!self.0.exists(), "original must be gone");
+            let qdir = crate::state::quarantine_dir().unwrap();
+            let found: Vec<_> = fs::read_dir(&qdir)
+                .unwrap()
+                .flatten()
+                .filter_map(|e| {
+                    let id = file_id(&e.metadata().ok()?);
+                    (id.is_some_and(|(d, i, _)| Some((d, i)) == before)).then_some(e.path())
+                })
+                .collect();
+            assert_eq!(found.len(), 1, "exactly one quarantined copy");
+            note.unwrap_or_default()
         }
     }
     impl Drop for Tmp {
@@ -1013,6 +1090,33 @@ mod tests {
     }
     #[test]
     #[cfg(target_os = "linux")]
+    fn quarantine_moves_and_restores() {
+        // Quarantine must live on the same filesystem as /tmp for the
+        // rename to work; point test state there for this test only.
+        let state = std::env::temp_dir().join(format!("nw-test-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        std::env::set_var("NODEWATCH_TEST_STATE", &state);
+        let t = Tmp::new("quarantine");
+        let note = t.quarantine();
+        assert!(note.contains("quarantined to"), "{note}");
+        let qdir = crate::state::quarantine_dir().unwrap();
+        let name = fs::read_dir(&qdir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains("quarantine"))
+            .map(|e| e.file_name().into_string().unwrap())
+            .expect("quarantined item");
+        let dest = crate::state::restore(&name).unwrap();
+        assert_eq!(dest, t.0);
+        assert!(t.0.join("data/db").exists(), "restored with contents");
+        assert!(!qdir.join(&name).exists());
+        std::env::remove_var("NODEWATCH_TEST_STATE");
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn use_is_seen_through_other_paths() {
         let t = Tmp::new("link");
         let link = t.0.with_extension("alias");
@@ -1023,7 +1127,9 @@ mod tests {
         let open = fs::File::open(t.0.join("sub/data/db")).unwrap();
         // As if /tmp were a symlink.
         let c = tmp_candidate("tmp:x", &link.join("sub"), Duration::ZERO);
-        let e = apply(&c, &AtomicBool::new(false)).unwrap_err().to_string();
+        let e = apply(&c, &AtomicBool::new(false), false)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("using it"), "{e}");
         // The same file under a path that does not match at all.
         let ids = inspect(&t.0).unwrap().ids;
@@ -1056,7 +1162,7 @@ mod tests {
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
         let c = tmp_candidate("tmp:x", &t.0, Duration::ZERO);
-        let a = apply_all(&[c], Caller::Cli, &AtomicBool::new(false));
+        let a = apply_all(&[c], Caller::Cli, &AtomicBool::new(false), false);
         let left = fs::read_dir(&t.0).unwrap().count();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let r = &a.results[0];
@@ -1067,7 +1173,7 @@ mod tests {
     fn cancelling_leaves_the_rest() {
         let t = Tmp::new("cancel");
         let c = tmp_candidate("tmp:x", &t.0, Duration::ZERO);
-        let a = apply_all(&[c], Caller::Mcp, &AtomicBool::new(true));
+        let a = apply_all(&[c], Caller::Mcp, &AtomicBool::new(true), false);
         assert!(!a.all_deleted() && t.0.exists());
         assert!(a.results[0].message.as_ref().unwrap().contains("cancelled"));
     }

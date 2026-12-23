@@ -63,6 +63,11 @@ it is still the user's decision:
 Never use `--all` unless the user asked for everything. An item that is in use
 is skipped, with the reason in `message`; do not delete it another way.
 
+Safer still: `--quarantine` moves stale `/tmp` items into a state-dir
+quarantine instead of deleting (`nodewatch prune --list`, then
+`nodewatch restore <name>` puts one back). MCP agents get the same
+flow: `plan_cleanup` (dry-run) then `apply_cleanup` with `confirm: true`.
+
 ## Exit codes and errors
 
 0 ok, 64 bad usage, 66 path or id not found, 69 not available on this system,

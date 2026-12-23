@@ -70,7 +70,8 @@ not found):
 ```
 
 It changes nothing but its own history file. `nodewatch mcp --allow-prune` adds one tool that deletes items
-listed by `prune`, chosen by id; it accepts no paths. It speaks MCP 2026-07-28
+listed by `prune`, chosen by id; it accepts no paths. Deletion needs a
+`plan_cleanup` first and `confirm: true`. It speaks MCP 2026-07-28
 and the versions back to 2024-11-05.
 
 **From a shell.** `nodewatch report --json` is the place to start.
@@ -98,6 +99,9 @@ URLs). This is best effort.
 nodewatch prune                                # list, with ids
 nodewatch prune --apply                        # ask, then delete everything listed
 nodewatch prune --apply --id go-build-cache    # ask, then delete one item
+nodewatch prune --apply --quarantine --yes     # move stale /tmp items to quarantine instead
+nodewatch prune --list                         # what is quarantined
+nodewatch restore <name>                       # put it back (refuses if it exists again)
 ```
 
 It asks you to type `yes`. Without a terminal, it needs `--yes` and either

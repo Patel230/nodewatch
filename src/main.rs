@@ -209,7 +209,47 @@ fn run(cli: Cli) -> Result<Output, Failure> {
             ids,
             all,
             yes,
-        } => prune(&ids, all, yes, cli.json),
+            quarantine,
+            list: _,
+        } => prune(&ids, all, yes, quarantine, cli.json),
+        Cmd::Prune { list: true, .. } => {
+            let dir = state::quarantine_dir().map_err(|e| Failure::failed(e.to_string()))?;
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            let text = if names.is_empty() {
+                "Quarantine is empty.\n".to_string()
+            } else {
+                names.iter().map(|n| format!("  {n}\n")).collect()
+            };
+            Ok(Output {
+                text,
+                json: serde_json::json!({ "quarantined": names }),
+                exit: 0,
+                warning: None,
+                raw: true,
+            })
+        }
+        Cmd::Restore { name } => {
+            let dest = state::restore(&name).map_err(|e| Failure::failed(e.to_string()))?;
+            let _ = state::append_prune(&serde_json::json!({
+                "time": when::rfc3339(state::now_unix()),
+                "caller": "cli",
+                "event": "restored",
+                "item": { "name": name, "to": dest.to_string_lossy() },
+            }));
+            Ok(Output {
+                text: format!("Restored to {}\n", dest.display()),
+                json: serde_json::json!({ "restored": dest.to_string_lossy() }),
+                exit: 0,
+                warning: None,
+                raw: true,
+            })
+        }
         cmd => {
             let scanning = matches!(cmd, Cmd::Scan { .. });
             if scanning {
@@ -268,7 +308,13 @@ fn with_progress<T>(progress: &Progress, work: impl FnOnce() -> T) -> T {
 }
 
 /// `prune --apply`: ask, or be told exactly what to delete.
-fn prune(ids: &[String], all: bool, yes: bool, json: bool) -> Result<Output, Failure> {
+fn prune(
+    ids: &[String],
+    all: bool,
+    yes: bool,
+    quarantine: bool,
+    json: bool,
+) -> Result<Output, Failure> {
     let can_ask = std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !json;
     if !yes && !can_ask {
         return Err(
@@ -290,7 +336,7 @@ fn prune(ids: &[String], all: bool, yes: bool, json: bool) -> Result<Output, Fai
         })?;
     }
     if cands.is_empty() {
-        let none = prune::apply_all(&[], prune::Caller::Cli, stop::flag());
+        let none = prune::apply_all(&[], prune::Caller::Cli, stop::flag(), quarantine);
         return Ok(Output {
             text: "Nothing to delete.\n".into(),
             ..commands::prune_applied(&none)
@@ -316,6 +362,6 @@ fn prune(ids: &[String], all: bool, yes: bool, json: bool) -> Result<Output, Fai
     // From here on, Ctrl-C finishes the current item and leaves the rest.
     stop::on_interrupt();
     stop::on_terminate();
-    let applied = prune::apply_all(&cands, prune::Caller::Cli, stop::flag());
+    let applied = prune::apply_all(&cands, prune::Caller::Cli, stop::flag(), quarantine);
     Ok(commands::prune_applied(&applied))
 }

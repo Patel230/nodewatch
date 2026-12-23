@@ -534,6 +534,8 @@ impl<W: Write + Send + 'static> Server<W> {
                     ids: Vec::new(),
                     all: false,
                     yes: false,
+                    quarantine: false,
+                    list: false,
                 },
                 None,
             ),
@@ -685,7 +687,7 @@ impl<W: Write + Send + 'static> Server<W> {
         };
         let stop = AtomicBool::new(ended());
         let applied = std::thread::scope(|s| {
-            let work = s.spawn(|| prune::apply_all(&cands, Caller::Mcp, &stop));
+            let work = s.spawn(|| prune::apply_all(&cands, Caller::Mcp, &stop, false));
             while !work.is_finished() {
                 stop.store(ended(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(5));
