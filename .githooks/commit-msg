@@ -1,0 +1,35 @@
+#!/bin/sh
+# Commit hygiene: subject shape, no AI co-authorship, no secrets.
+# Skip with: git commit --no-verify
+set -eu
+msg_file=$1
+
+# Subject: "type: summary", type from the project's history.
+subject=$(sed -n '1p' "$msg_file")
+case "$subject" in
+  ''|*[![:print:]]*) echo "commit-msg: empty or non-printable subject" >&2; exit 1 ;;
+esac
+case "$subject" in
+  Fix*:*|Add*:*|Remove*:*|Update*:*|Bump*:*|Use*:*|Make*:*|Close*:*|Improve*:*|Docs*:*|Test*:*|CI*:*|Refactor*:*|Security*:*|Speed*:*|Clean*:*|Harden*:*)
+    ;;
+  *)
+    echo "commit-msg: subject must start with a type, e.g. 'Fix: ...' (got: $subject)" >&2
+    exit 1
+    ;;
+esac
+
+# No AI co-authors, ever. This also blocks the common spellings.
+if grep -qiE '^[[:space:]]*(co-authored-by|coauthored-by|generated with|written by)[[:space:]]*.*(claude|gpt|codex|copilot|gemini|llm|ai assistant|anthropic|openai|google)' "$msg_file"; then
+  echo "commit-msg: AI co-authorship trailers are not allowed" >&2
+  exit 1
+fi
+if grep -qiE '^[[:space:]]*co-authored-by:' "$msg_file"; then
+  echo "commit-msg: Co-Authored-By trailers are not allowed in this repo" >&2
+  exit 1
+fi
+
+# Secret-shaped tokens in the message itself.
+if grep -qE 'ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY' "$msg_file"; then
+  echo "commit-msg: message looks like it contains a secret" >&2
+  exit 1
+fi

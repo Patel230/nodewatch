@@ -1,0 +1,19 @@
+#!/bin/sh
+# Run the same checks CI runs, before they hit GitHub.
+# Skip with: git push --no-verify
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+# Anything pushed must not carry the blocked trailers either.
+# (Local history before hooks existed is not rewritten; this guards new pushes.)
+if git diff --cached --quiet 2>/dev/null; then :; fi
+for sha in $(git rev-list --no-merges --not --remotes 2>/dev/null | head -50); do
+  if git log -1 --format='%B' "$sha" 2>/dev/null | grep -qiE '^[[:space:]]*co-authored-by:'; then
+    echo "pre-push: commit $sha has a Co-Authored-By trailer — amend it first" >&2
+    exit 1
+  fi
+done
+
+cargo fmt --check
+cargo clippy --all-targets --locked --quiet -- -D warnings
+cargo test --release --locked --quiet

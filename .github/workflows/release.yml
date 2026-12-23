@@ -7,8 +7,15 @@ on:
 permissions:
   contents: write
 
+# A second tag push must not interleave artifact uploads.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   build:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -28,17 +35,20 @@ jobs:
           - target: x86_64-pc-windows-gnu
             os: windows-latest
             artifact: nodewatch-windows-x86_64.zip
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
       - name: Install musl linker (aarch64 only)
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: rustup component add llvm-tools-preview
-      - run: cargo build --release --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
@@ -59,6 +69,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 7
           path: |
             ${{ matrix.artifact }}
             ${{ matrix.artifact }}.sha256
@@ -66,6 +78,7 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:

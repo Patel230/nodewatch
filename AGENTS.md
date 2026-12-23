@@ -8,6 +8,11 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
+Install the hooks once after cloning (`./scripts/install-hooks.sh`): they
+run `fmt` + clippy before every commit, `fmt` + clippy + tests before every
+push, and reject commit subjects without a type (`Fix:`, `Add:`, …),
+`Co-Authored-By` trailers, and secret-shaped tokens.
+
 CI also runs `cargo check` for macOS, Windows and aarch64 musl.
 
 ## Layout

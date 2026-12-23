@@ -5,28 +5,55 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# One run per ref: a new push cancels the older, still-running one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-main: true
+          cache-targets: true
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --release
-      - run: cargo build --release
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # A test that shells out to the binary (system_loads, existing_json)
+      # needs the release build first, exactly as before.
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
 
   cross-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-gnu
+          - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin, aarch64-apple-darwin, x86_64-pc-windows-gnu, aarch64-unknown-linux-musl
-      - run: cargo check --target x86_64-apple-darwin
-      - run: cargo check --target aarch64-apple-darwin
-      - run: cargo check --target x86_64-pc-windows-gnu
-      - run: cargo check --target aarch64-unknown-linux-musl
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cross-${{ matrix.target }}
+      - run: cargo check --locked --target ${{ matrix.target }}

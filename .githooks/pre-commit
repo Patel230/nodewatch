@@ -1,0 +1,24 @@
+#!/bin/sh
+# Fast checks only: full tests run in pre-push and CI.
+# Skip with: git commit --no-verify
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+# Blocked: stale / target junk must never be committed.
+if git diff --cached --name-only --diff-filter=ACMRT \
+    | grep -qE '^(target|dist)/'; then
+  echo "pre-commit: staged files under target/ or dist/ — unstage them" >&2
+  exit 1
+fi
+
+if git diff --cached --name-only | grep -q '\.rs$'; then
+  cargo fmt --check
+  # Only what is staged: clippy on the whole crate would re-check
+  # unchanged files on every commit.
+  if command -v cargo >/dev/null 2>&1; then
+    cargo clippy --all-targets --locked --quiet -- -D warnings || {
+      echo "pre-commit: clippy failed — fix or commit with --no-verify" >&2
+      exit 1
+    }
+  fi
+fi
