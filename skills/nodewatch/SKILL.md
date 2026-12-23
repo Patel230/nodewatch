@@ -24,6 +24,7 @@ anything.
 | Who is writing? | `nodewatch writers /path --json` |
 | Did it grow? | `nodewatch history --since 24h --json` (`forecasts` is least-squares, r²-gated) |
 | What is slow? | `nodewatch sys --json` and `nodewatch io --json` |
+| What uses the most memory? | `nodewatch sys --by mem --json` |
 | What listens / what failed? | `nodewatch net --json` |
 | Stream health over time? | `nodewatch watch --interval 10 --count 3 --json` |
 | Are the drives healthy? | `sudo nodewatch smart --json` |

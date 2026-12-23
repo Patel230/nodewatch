@@ -128,6 +128,8 @@ pub struct Thresholds {
     /// Times the number of CPU threads.
     pub load_x: (f64, f64),
     pub wear: (f64, f64),
+    /// Percent of RAM used, measured as total minus available.
+    pub memory: (f64, f64),
 }
 
 impl Default for Thresholds {
@@ -140,6 +142,7 @@ impl Default for Thresholds {
             swap: (80.0, 95.0),
             load_x: (1.0, 2.0),
             wear: (75.0, 90.0),
+            memory: (85.0, 95.0),
         }
     }
 }
@@ -547,6 +550,19 @@ fn check_system(t: &Thresholds, sys: &system::SystemInfo, out: &mut Vec<Check>) 
             );
         }
     }
+    if sys.mem.total > 0 {
+        let pct = sys.mem_used_pct();
+        out.push(
+            Check::measured("memory", "memory", (pct, "%"), t.memory)
+                .detail(format!(
+                    "{pct:.0}% used ({} of {}), {} available",
+                    disk::human(sys.mem.total - sys.mem.available),
+                    disk::human(sys.mem.total),
+                    disk::human(sys.mem.available)
+                ))
+                .next("nodewatch sys --by mem", "shows what uses the most memory"),
+        );
+    }
     if sys.swap.total > 0 {
         let pct = sys.swap.used as f64 / sys.swap.total as f64 * 100.0;
         out.push(
@@ -794,6 +810,58 @@ mod tests {
         assert_eq!(find(&checks, "wear:/dev/nvme0n1").severity, Severity::Warn);
         assert_eq!((exit_code(&checks), overall(&checks)), (2, "crit"));
     }
+    #[test]
+    fn memory_pressure_warns_and_crits() {
+        let sys_with_mem = |total: u64, available: u64| crate::system::SystemInfo {
+            hostname: String::new(),
+            os: String::new(),
+            kernel: String::new(),
+            uptime_secs: 0,
+            load: [0.0; 3],
+            cpu: crate::system::CpuInfo {
+                model: String::new(),
+                cores: 0,
+                threads: 0,
+                max_mhz: 0.0,
+                flags: vec![],
+                usage_pct: 0.0,
+                freq_mhz: vec![],
+            },
+            mem: crate::system::MemInfo {
+                total,
+                used: total - available,
+                free: 0,
+                available,
+                cached: 0,
+                buffers: 0,
+            },
+            swap: crate::system::MemInfo {
+                total: 0,
+                used: 0,
+                free: 0,
+                available: 0,
+                cached: 0,
+                buffers: 0,
+            },
+            devices: vec![],
+            temps: vec![("cpu".to_string(), 40.0)],
+        };
+        let mut out = Vec::new();
+        check_system(&Thresholds::default(), &sys_with_mem(1000, 40), &mut out);
+        let c = find(&out, "memory");
+        assert_eq!(c.severity, Severity::Crit, "96% used is critical");
+        assert!(c.next.iter().any(|n| n.command == "nodewatch sys --by mem"));
+        out.clear();
+        check_system(&Thresholds::default(), &sys_with_mem(1000, 100), &mut out);
+        assert_eq!(find(&out, "memory").severity, Severity::Warn);
+        out.clear();
+        check_system(&Thresholds::default(), &sys_with_mem(0, 0), &mut out);
+        assert!(
+            !out.iter().any(|c| c.id == "memory"),
+            "unmeasured RAM is not reported as a memory check"
+        );
+    }
+
     #[test]
     fn io_write_rate_warns_only_above_threshold() {
         let mut out = Vec::new();
