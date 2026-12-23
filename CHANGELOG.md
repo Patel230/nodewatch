@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 ### Added
 - `nodewatch` alone prints a short summary; `nodewatch report --json` is the
@@ -27,6 +27,19 @@
 - JSON is on one line when piped.
 
 ### Fixed
+- `prune` deletes through an fd-anchored, identity-checked tree instead of the
+  path, so a swapped path cannot redirect deletion; numeric `user:pass`
+  credentials are now masked in command lines, not just letter ones.
+- Unknown values are no longer shown as 0: statvfs arithmetic, meminfo,
+  uptime, load average, CPU guest time, and non-Unix `stat` all report
+  `null`/unknown instead of fabricated zeroes.
+- Redaction no longer leaks `--key`, `--auth`, `-u=`, separate `Bearer`
+  values, embedded token prefixes, or `X-Auth` header values.
+- `doctor` reports `unknown` when nothing could be measured, and checks
+  SMART on `mmcblk`/`xvda` drives.
+- MCP `ping` answers for modern clients; `apply_cleanup` is serialized.
+- The TUI refreshes and deletes on background threads, and state files are
+  `0600`, fsynced, and rotated.
 - `prune` no longer takes temporary folders that hold a project or a mounted
   drive, that a program is running from, or that were only just copied there.
 - Unknown values are no longer shown as 0.

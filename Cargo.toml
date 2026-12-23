@@ -1,6 +1,6 @@
 [package]
 name = "nodewatch"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Know your machine — full-machine disk, CPU, RAM, process and hygiene monitor"
 license = "MIT"
