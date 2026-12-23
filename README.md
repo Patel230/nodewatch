@@ -102,6 +102,8 @@ nodewatch prune --apply --id go-build-cache    # ask, then delete one item
 nodewatch prune --apply --quarantine --yes     # move stale /tmp items to quarantine instead
 nodewatch prune --list                         # what is quarantined
 nodewatch restore <name>                       # put it back (refuses if it exists again)
+nodewatch purge-quarantine                     # dry-run: what is old enough to purge
+nodewatch purge-quarantine --apply --yes       # permanently delete items older than 7d (asks to type `purge`)
 ```
 
 It asks you to type `yes`. Without a terminal, it needs `--yes` and either

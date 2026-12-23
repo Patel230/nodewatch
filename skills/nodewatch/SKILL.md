@@ -68,6 +68,12 @@ quarantine instead of deleting (`nodewatch prune --list`, then
 `nodewatch restore <name>` puts one back). MCP agents get the same
 flow: `plan_cleanup` (dry-run) then `apply_cleanup` with `confirm: true`.
 
+Quarantined items can be purged permanently once old enough:
+`nodewatch purge-quarantine` (dry-run, default 7d) then
+`nodewatch purge-quarantine --apply --yes`. MCP: `plan_purge_quarantine`
+then `purge_quarantine` with `confirm: true`. Purge uses the quarantine
+name's timestamp, never file mtimes, and re-checks ownership and use.
+
 ## Exit codes and errors
 
 0 ok, 64 bad usage, 66 path or id not found, 69 not available on this system,

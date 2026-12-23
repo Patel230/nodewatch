@@ -129,6 +129,25 @@ Deletions are logged in ~/.local/state/nodewatch/prune.jsonl.")]
         /// Quarantine name, as shown by `nodewatch prune --list`.
         name: String,
     },
+    /// Permanently delete quarantined items older than a period.
+    /// Dry-run by default; with --apply it asks to type `purge`.
+    #[command(after_help = "\
+Lists quarantined items that have been waiting at least --older-than.
+With --apply it asks you to type `purge` before deleting anything;
+--yes skips the question for scripts. Purge only touches items in
+the quarantine folder, and only after re-checking they are yours,
+unused, and unchanged. Purged items cannot be restored.")]
+    PurgeQuarantine {
+        /// Only items quarantined at least this long ago: 24h, 7d or 2w.
+        #[arg(long = "older-than", default_value = "7d", value_name = "PERIOD")]
+        older_than: String,
+        /// Delete, after asking.
+        #[arg(long)]
+        apply: bool,
+        /// Do not ask first.
+        #[arg(long, requires = "apply")]
+        yes: bool,
+    },
     /// How much each drive grew.
     #[command(after_help = "\
 Compares the drives now with the saved snapshot nearest to the time you ask

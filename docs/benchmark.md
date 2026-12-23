@@ -41,6 +41,6 @@ docs (cleanmcp, disk-janitor, linux-cleanup, safesweep, FreeMyDisk).
 - **Honest unknown**: missing data is `null` / "not checked", never 0.
   Most competitors report 0 or omit silently.
 - **No history required**: live 3-sample baselines work on first run.
-- **Limits**: no quarantine/restore (deletion is permanent after the
-  plan/confirm gate), no web UI, no time-series storage, no network
-  traffic monitoring (listeners only).
+- **Limits**: no web UI, no time-series storage, no network
+  traffic monitoring (listeners only). Quarantine has a retention
+  purge (`purge-quarantine`, dry-run first, typed confirmation).

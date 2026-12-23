@@ -212,27 +212,27 @@ fn run(cli: Cli) -> Result<Output, Failure> {
             quarantine,
             list: _,
         } => prune(&ids, all, yes, quarantine, cli.json),
-        Cmd::Prune { list: true, .. } => {
-            let dir = state::quarantine_dir().map_err(|e| Failure::failed(e.to_string()))?;
-            let mut names: Vec<String> = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            let text = if names.is_empty() {
-                "Quarantine is empty.\n".to_string()
-            } else {
-                names.iter().map(|n| format!("  {n}\n")).collect()
+        Cmd::Prune { list: true, .. } => Ok(commands::quarantine_listing()),
+        Cmd::PurgeQuarantine {
+            older_than,
+            apply: true,
+            yes,
+        } => purge_quarantine(&older_than, yes, cli.json),
+        Cmd::PurgeQuarantine { older_than, .. } => {
+            let ctx = Ctx {
+                paint: Paint::for_stdout(),
+                json: cli.json,
+                cancel: stop::flag(),
+                progress: &Progress::default(),
             };
-            Ok(Output {
-                text,
-                json: serde_json::json!({ "quarantined": names }),
-                exit: 0,
-                warning: None,
-                raw: true,
-            })
+            commands::run(
+                &Cmd::PurgeQuarantine {
+                    older_than,
+                    apply: false,
+                    yes: false,
+                },
+                &ctx,
+            )
         }
         Cmd::Restore { name } => {
             let dest = state::restore(&name).map_err(|e| Failure::failed(e.to_string()))?;
@@ -305,6 +305,50 @@ fn with_progress<T>(progress: &Progress, work: impl FnOnce() -> T) -> T {
         let _done = Done(&done);
         work()
     })
+}
+
+/// `purge-quarantine --apply`: ask to type `purge`, then delete.
+/// Re-plans just before deleting, so a changed item is never purged.
+fn purge_quarantine(older_than: &str, yes: bool, json: bool) -> Result<Output, Failure> {
+    let secs = when::parse_span(older_than).map_err(|e| Failure::usage(format!("{e:#}")))?;
+    let items = prune::quarantine_items();
+    let planned = prune::purge_plan(&items, Duration::from_secs(secs));
+    if planned.is_empty() {
+        return Ok(Output {
+            text: "Nothing to purge.\n".into(),
+            json: serde_json::json!({ "planned": [], "total_bytes": 0 }),
+            exit: 0,
+            warning: None,
+            raw: true,
+        });
+    }
+    let can_ask = std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !json;
+    if !yes && !can_ask {
+        return Err(
+            Failure::usage("nothing purged: there is no terminal to ask on")
+                .hint("add --yes to purge without asking, or run without --json on a terminal"),
+        );
+    }
+    if !yes {
+        let total: u64 = planned.iter().filter_map(|i| i.bytes).sum();
+        eprint!(
+            "Permanently delete {} quarantined item(s) (about {})? Type `purge` to continue: ",
+            planned.len(),
+            disk::human(total),
+        );
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if answer.trim() != "purge" {
+            return Ok(text_only("Nothing purged.\n".into()));
+        }
+    }
+    stop::on_interrupt();
+    stop::on_terminate();
+    let names: Vec<String> = planned.iter().map(|i| i.name.clone()).collect();
+    let applied = prune::purge_quarantine(&names, prune::Caller::Cli, stop::flag());
+    let mut out = commands::prune_applied(&applied);
+    out.text.insert_str(0, "Purged from quarantine:\n");
+    Ok(out)
 }
 
 /// `prune --apply`: ask, or be told exactly what to delete.

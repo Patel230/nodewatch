@@ -347,6 +347,204 @@ pub fn apply_all(
     }
 }
 
+/// One quarantined item, as listed before a purge.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QuarantineItem {
+    /// The quarantine name: `<unix-ts>-<original name>`.
+    pub name: String,
+    /// When it was quarantined, from the name. None if the name has
+    /// no parseable timestamp; such items are never purged.
+    pub quarantined_at: Option<i64>,
+    /// Size measured just now; None if it could not be measured.
+    pub bytes: Option<u64>,
+    /// Mountpoint of the drive holding it.
+    pub mountpoint: Option<String>,
+}
+
+/// List quarantined items, oldest first. The age comes from the
+/// leading timestamp in the name (the rename instant), so a file
+/// modified inside the tree cannot fake its age.
+pub fn quarantine_items() -> Vec<QuarantineItem> {
+    let Ok(qdir) = crate::state::quarantine_dir() else {
+        return Vec::new();
+    };
+    let mut out: Vec<QuarantineItem> = fs::read_dir(qdir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let quarantined_at = name
+                .split_once('-')
+                .and_then(|(ts, _)| ts.parse::<i64>().ok());
+            let bytes = inspect(&e.path()).ok().map(|t| t.bytes);
+            let mountpoint = crate::disk::all_stats().ok().and_then(|all| {
+                crate::disk::drive_of(&all, &e.path()).map(|s| s.mount.mountpoint.clone())
+            });
+            Some(QuarantineItem {
+                name,
+                quarantined_at,
+                bytes,
+                mountpoint,
+            })
+        })
+        .collect();
+    out.sort_by_key(|i| i.quarantined_at.unwrap_or(i64::MAX));
+    out
+}
+
+/// What `purge_quarantine` would delete: items with a parseable
+/// timestamp at least `max_age` old. Unparseable names are kept,
+/// always, so a hand-dropped file is never touched.
+pub fn purge_plan(items: &[QuarantineItem], max_age: Duration) -> Vec<QuarantineItem> {
+    let now = crate::state::now_unix() as i128;
+    items
+        .iter()
+        .filter(|i| {
+            i.quarantined_at
+                .is_some_and(|ts| now - i128::from(ts) >= i128::from(max_age.as_secs()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Permanently delete the named quarantined items, one by one, with
+/// the same guards as `apply`: mine, unused, unchanged, and the
+/// quarantine parent re-derived from the canonical state dir.
+/// Logged before and after each item, like `apply_all`.
+pub fn purge_quarantine(names: &[String], caller: Caller, cancel: &AtomicBool) -> Applied {
+    let mut log_error = None;
+    let mut log = |event: &str, detail: serde_json::Value| {
+        let entry = serde_json::json!({
+            "time": crate::when::rfc3339(crate::state::now_unix()),
+            "caller": caller,
+            "event": event,
+            "item": detail,
+        });
+        if let Err(e) = crate::state::append_prune(&entry) {
+            if log_error.is_none() {
+                log_error = Some(format!("{e:#}"));
+            }
+        }
+    };
+    let qdir = crate::state::quarantine_dir().unwrap_or_default();
+    let mut results = Vec::new();
+    for name in names {
+        let mut outcome = Outcome {
+            id: name.clone(),
+            path: None,
+            deleted: false,
+            partly_deleted: false,
+            estimated_bytes: None,
+            message: None,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            outcome.message = Some("cancelled before it was started".into());
+        } else {
+            log("purge-started", serde_json::json!({ "name": name }));
+            match purge_one(&qdir, name) {
+                Ok(bytes) => {
+                    outcome.deleted = true;
+                    outcome.estimated_bytes = Some(bytes);
+                }
+                Err(e) => {
+                    outcome.partly_deleted = e.is::<Partly>();
+                    outcome.message = Some(format!("{e:#}"));
+                }
+            }
+            log("purge-finished", serde_json::json!(outcome));
+        }
+        results.push(outcome);
+    }
+    Applied {
+        results,
+        drives: Vec::new(),
+        log_error,
+    }
+}
+
+fn purge_one(qdir: &Path, name: &str) -> Result<u64> {
+    if !cfg!(target_os = "linux") {
+        bail!("skipped: cannot verify use on this platform");
+    }
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || Path::new(name).components().count() != 1
+    {
+        bail!("skipped: bad quarantine name");
+    }
+    let p = qdir.join(name);
+    if p.parent() != Some(qdir) {
+        bail!("skipped: not directly inside quarantine");
+    }
+    if !is_mine(&p) {
+        bail!("skipped: it belongs to another user");
+    }
+    let root_id = fs::symlink_metadata(&p)
+        .ok()
+        .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)));
+    let tree = match inspect(&p) {
+        Ok(t) => t,
+        Err(why) => bail!("skipped: {why}"),
+    };
+    if root_id != tree.root_id {
+        bail!("skipped: it was replaced since it was listed");
+    }
+    match in_use(&p, &tree.ids) {
+        Ok(_) => {}
+        Err(user) => bail!("skipped: {user} is using it"),
+    }
+    if fs::symlink_metadata(&p)
+        .ok()
+        .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+        != tree.root_id
+    {
+        bail!("skipped: it changed while checking");
+    }
+    let bytes = tree.bytes;
+    let root = format!("{}", p.display());
+    let path_cstr = std::ffi::CString::new(root.as_bytes())
+        .map_err(|_| anyhow::anyhow!("path contains a NUL byte"))?;
+    let fd = unsafe {
+        libc::open(
+            path_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        bail!("skipped: cannot anchor it for deletion");
+    }
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dir = unsafe { fs::File::from_raw_fd(fd) };
+    if dir
+        .metadata()
+        .ok()
+        .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+        != tree.root_id
+    {
+        bail!("skipped: it changed while checking");
+    }
+    let is_dir = dir.metadata().is_ok_and(|m| m.is_dir());
+    let fd_root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    let result: Result<()> = if !is_dir {
+        fs::remove_file(&fd_root).map(|_| ()).map_err(Into::into)
+    } else {
+        remove_tree_fd(&fd_root, &tree)
+    };
+    if let Err(e) = result {
+        let left = walkdir::WalkDir::new(&p).into_iter().flatten().count() as u64;
+        return Err(if left < tree.entries {
+            e.context(Partly)
+        } else {
+            e
+        });
+    }
+    Ok(bytes)
+}
+
 /// Removal started and then failed.
 #[derive(Debug)]
 struct Partly;
@@ -896,6 +1094,10 @@ fn fmt_age(d: Duration) -> String {
 mod tests {
     use super::*;
 
+    /// NODEWATCH_TEST_STATE is process-global; tests that set it must
+    /// not run at the same time.
+    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     pub fn tmp_candidate(id: &str, path: &Path, max_age: Duration) -> Candidate {
         Candidate {
             id: id.into(),
@@ -1091,6 +1293,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn quarantine_moves_and_restores() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap();
         // Quarantine must live on the same filesystem as /tmp for the
         // rename to work; point test state there for this test only.
         let state = std::env::temp_dir().join(format!("nw-test-state-{}", std::process::id()));
@@ -1111,6 +1314,64 @@ mod tests {
         assert_eq!(dest, t.0);
         assert!(t.0.join("data/db").exists(), "restored with contents");
         assert!(!qdir.join(&name).exists());
+        std::env::remove_var("NODEWATCH_TEST_STATE");
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn purge_plan_uses_name_timestamp_and_keeps_unknown() {
+        let now = crate::state::now_unix();
+        let mk = |name: &str, ts: Option<i64>| QuarantineItem {
+            name: name.into(),
+            quarantined_at: ts,
+            bytes: Some(1),
+            mountpoint: None,
+        };
+        let items = vec![
+            mk("100-old", Some(now - 10 * 86_400)),
+            mk("200-new", Some(now - 86_400)),
+            mk("hand-dropped", None),
+        ];
+        let planned = purge_plan(&items, Duration::from_secs(7 * 86_400));
+        assert_eq!(
+            planned.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            ["100-old"]
+        );
+        // Nothing old enough: empty, not an error.
+        assert!(purge_plan(&items, Duration::from_secs(365 * 86_400)).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn purge_deletes_only_quarantined_and_keeps_others() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let state = std::env::temp_dir().join(format!("nw-test-purge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(state.join("quarantine")).unwrap();
+        std::env::set_var("NODEWATCH_TEST_STATE", &state);
+        let old = crate::state::now_unix() - 10 * 86_400;
+        let fresh = crate::state::now_unix();
+        let qdir = state.join("quarantine");
+        fs::create_dir_all(qdir.join("old-file")).unwrap();
+        fs::write(qdir.join("old-file").join("x"), b"x").unwrap();
+        fs::create_dir_all(qdir.join("fresh-file")).unwrap();
+        fs::write(qdir.join("fresh-file").join("x"), b"x").unwrap();
+        let old_name = format!("{old}-.tmpold");
+        let fresh_name = format!("{fresh}-.tmpfresh");
+        fs::rename(qdir.join("old-file"), qdir.join(&old_name)).unwrap();
+        fs::rename(qdir.join("fresh-file"), qdir.join(&fresh_name)).unwrap();
+        let plan = purge_plan(&quarantine_items(), Duration::from_secs(7 * 86_400));
+        assert_eq!(
+            plan.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+            [old_name.as_str()]
+        );
+        let applied = purge_quarantine(&[old_name.clone()], Caller::Cli, &AtomicBool::new(false));
+        assert!(applied.results[0].deleted, "{:?}", applied.results);
+        assert!(!qdir.join(&old_name).exists());
+        assert!(qdir.join(&fresh_name).exists(), "fresh item kept");
+        // A path-like name is refused outright.
+        let bad = purge_quarantine(&["../evil".into()], Caller::Cli, &AtomicBool::new(false));
+        assert!(!bad.results[0].deleted);
         std::env::remove_var("NODEWATCH_TEST_STATE");
         let _ = fs::remove_dir_all(&state);
     }

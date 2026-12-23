@@ -410,7 +410,8 @@ impl<W: Write + Send + 'static> Server<W> {
         if !self.allow_prune
             && (name == "apply_cleanup"
                 || name == "quarantine_cleanup"
-                || name == "restore_quarantine")
+                || name == "restore_quarantine"
+                || name == "purge_quarantine")
         {
             let ids: Vec<String> = params["arguments"]["ids"]
                 .as_array()
@@ -591,15 +592,57 @@ impl<W: Write + Send + 'static> Server<W> {
                 };
             }
             "list_quarantine" => {
-                let dir = crate::state::quarantine_dir().map_err(|e| format!("{e:#}"))?;
-                let mut names: Vec<String> = std::fs::read_dir(&dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .collect();
-                names.sort();
-                return Ok(json!({ "quarantined": names }));
+                let out = crate::commands::quarantine_listing();
+                return Ok(out.json);
+            }
+            "plan_purge_quarantine" => {
+                let older_than = text("older_than").unwrap_or_else(|| "7d".into());
+                let secs = crate::when::parse_span(&older_than).map_err(|e| format!("{e:#}"))?;
+                let out = crate::commands::purge_plan(std::time::Duration::from_secs(secs));
+                return Ok(out.json);
+            }
+            "purge_quarantine" => {
+                if !self.allow_prune {
+                    return Err(
+                        "This server is read-only and purged nothing. The user can run: nodewatch purge-quarantine --older-than 7d --apply --yes"
+                            .into(),
+                    );
+                }
+                if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+                    return Err(
+                        "Nothing purged: confirm is not true. Call plan_purge_quarantine, show the user the plan, and only then call purge_quarantine with confirm: true."
+                            .into(),
+                    );
+                }
+                let older_than = text("older_than").unwrap_or_else(|| "7d".into());
+                let secs = crate::when::parse_span(&older_than).map_err(|e| format!("{e:#}"))?;
+                let items = crate::prune::quarantine_items();
+                let planned =
+                    crate::prune::purge_plan(&items, std::time::Duration::from_secs(secs));
+                let names: Vec<String> = planned.iter().map(|i| i.name.clone()).collect();
+                if names.is_empty() {
+                    return Ok(json!({ "purged": [], "note": "nothing to purge" }));
+                }
+                let _deleting = Held::take(&self.deleting, 1)
+                    .ok_or("a deletion is already running; wait for it to finish")?;
+                let _critical = crate::stop::Critical::enter();
+                let ended = || {
+                    cancel.load(Ordering::Relaxed)
+                        || self.closing.load(Ordering::SeqCst)
+                        || crate::stop::requested()
+                };
+                let stop = AtomicBool::new(ended());
+                let applied = std::thread::scope(|s| {
+                    let work =
+                        s.spawn(|| crate::prune::purge_quarantine(&names, Caller::Mcp, &stop));
+                    while !work.is_finished() {
+                        stop.store(ended(), Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    work.join()
+                });
+                let applied = applied.map_err(|_| "failed while purging; see prune.jsonl")?;
+                return Ok(crate::commands::prune_applied(&applied).json);
             }
             "restore_quarantine" => {
                 let name = args["name"].as_str().unwrap_or_default();
@@ -1091,10 +1134,49 @@ fn tools(allow_prune: bool) -> Vec<Value> {
     out.push(json!({
         "name": "list_quarantine",
         "title": "List quarantined items",
-        "description": "Names of items moved into quarantine by quarantine_cleanup. Takes no arguments.",
+        "description": "Quarantined items with age and size, oldest first. Takes no arguments.",
         "inputSchema": { "type": "object", "additionalProperties": false },
         "annotations": { "readOnlyHint": true, "openWorldHint": false },
     }));
+    out.push(json!({
+        "name": "plan_purge_quarantine",
+        "title": "Plan quarantine purge (dry-run)",
+        "description": "Dry-run: lists quarantined items older than older_than (default 7d) that purge_quarantine would delete. Deletes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "older_than": { "type": "string", "description": "Minimum quarantine age, such as 24h, 7d or 2w (default 7d)" },
+            },
+            "additionalProperties": false,
+        },
+        "annotations": { "readOnlyHint": true, "openWorldHint": false },
+    }));
+    if allow_prune {
+        out.push(json!({
+            "name": "purge_quarantine",
+            "title": "Permanently purge quarantined items",
+            "description": "Permanently delete quarantined items older than older_than (default 7d), oldest first. Requires confirm: true after the user agrees. Items in use are skipped. Takes no paths; only quarantine names. Purged items cannot be restored.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "older_than": { "type": "string", "description": "Minimum quarantine age, such as 24h, 7d or 2w (default 7d)" },
+                    "confirm": {
+                        "type": "boolean",
+                        "description": "True only after the user agreed to exactly these items",
+                    },
+                },
+                "required": ["confirm"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false,
+            },
+            "_meta": { "anthropic/requiresUserInteraction": true },
+        }));
+    }
     out
 }
 
@@ -1385,8 +1467,13 @@ mod tests {
         assert!(names(true).contains(&"apply_cleanup".to_string()));
         for t in tools(true) {
             let reads = t["annotations"]["readOnlyHint"] == true;
-            let write_tool = ["apply_cleanup", "quarantine_cleanup", "restore_quarantine"]
-                .contains(&t["name"].as_str().unwrap());
+            let write_tool = [
+                "apply_cleanup",
+                "quarantine_cleanup",
+                "restore_quarantine",
+                "purge_quarantine",
+            ]
+            .contains(&t["name"].as_str().unwrap());
             assert_eq!(reads, !write_tool, "{}", t["name"]);
             assert_eq!(t["inputSchema"]["type"], "object");
         }

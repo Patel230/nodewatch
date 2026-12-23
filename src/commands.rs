@@ -79,6 +79,18 @@ pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
         Cmd::Writers { path, sample, top } => writers(path.as_deref(), *sample, *top, ctx),
         Cmd::Prune { apply: false, .. } => Ok(prune_list(&crate::prune::candidates(ctx.cancel))),
         Cmd::Prune { apply: true, .. } => Err(Failure::usage("deleting needs confirmation")),
+        Cmd::PurgeQuarantine {
+            older_than,
+            apply: false,
+            ..
+        } => {
+            let secs = crate::when::parse_span(older_than)
+                .map_err(|e| Failure::usage(format!("{e:#}")))?;
+            Ok(purge_plan(Duration::from_secs(secs)))
+        }
+        Cmd::PurgeQuarantine { apply: true, .. } => {
+            Err(Failure::usage("purging needs confirmation"))
+        }
         Cmd::History { since, last } => history(since, *last),
         Cmd::Sys { procs, by } => sys(*procs, *by),
         // Off Linux there is nothing to read these from.
@@ -662,6 +674,71 @@ pub fn prune_table(cands: &[Candidate]) -> String {
         );
     }
     out
+}
+
+/// Quarantined items, oldest first, with their ages. Shared by
+/// `prune --list` and the MCP `list_quarantine` tool.
+pub fn quarantine_listing() -> Output {
+    let items = crate::prune::quarantine_items();
+    let now = crate::state::now_unix();
+    let mut text = String::new();
+    if items.is_empty() {
+        text.push_str("Quarantine is empty.\n");
+    } else {
+        for i in &items {
+            let age = i
+                .quarantined_at
+                .map(|ts| crate::when::span((now - ts).max(0) as u64))
+                .unwrap_or_else(|| "unknown age".into());
+            let size = i.bytes.map(disk::human).unwrap_or_else(|| "unknown".into());
+            let _ = writeln!(text, "  {size:>10}  {age:>6}  {}", clean(&i.name));
+        }
+    }
+    Output::new(
+        text,
+        json!({ "schema_version": SCHEMA, "quarantined": items }),
+    )
+}
+
+/// Dry-run for a purge: the items that would be deleted, oldest
+/// first, with their ages and sizes. Deletes nothing.
+pub fn purge_plan(max_age: Duration) -> Output {
+    let items = crate::prune::quarantine_items();
+    let planned = crate::prune::purge_plan(&items, max_age);
+    let total: u64 = planned.iter().filter_map(|i| i.bytes).sum();
+    let mut text = String::new();
+    if planned.is_empty() {
+        text.push_str("Nothing to purge.\n");
+    } else {
+        let _ = writeln!(
+            text,
+            "Would permanently delete {} quarantined item(s) older than {}:",
+            planned.len(),
+            crate::when::span(max_age.as_secs())
+        );
+        for i in &planned {
+            let age = i
+                .quarantined_at
+                .map(|ts| crate::when::span((crate::state::now_unix() - ts).max(0) as u64))
+                .unwrap_or_else(|| "unknown age".into());
+            let size = i.bytes.map(disk::human).unwrap_or_else(|| "unknown".into());
+            let _ = writeln!(text, "  {size:>10}  {age:>6}  {}", clean(&i.name));
+        }
+        let _ = writeln!(
+            text,
+            "\nTotal about {}. Nothing deleted yet.",
+            disk::human(total)
+        );
+    }
+    Output::new(
+        text,
+        json!({
+            "schema_version": SCHEMA,
+            "planned": planned,
+            "total_bytes": total,
+            "note": "nothing was deleted",
+        }),
+    )
 }
 
 fn prune_list(cands: &[Candidate]) -> Output {
