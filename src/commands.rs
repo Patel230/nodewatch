@@ -1,7 +1,8 @@
 //! Command execution shared by CLI subcommands and the TUI command palette.
-//! Every command returns text for display; `prune --apply` is the only one
-//! that mutates the filesystem, and it is allowlist-only.
+//! Every command returns text for display. `run` never deletes anything;
+//! `prune_apply_text` does, and is allowlist-only.
 
+use crate::prune::{Candidate, ToolOutput};
 use crate::{disk, render, state};
 use anyhow::Result;
 
@@ -76,43 +77,14 @@ pub fn run(cmd: &str, args: &[String]) -> Result<String> {
                 }
             }
         }
+        // Always a dry run. The TUI handles `prune --apply` itself, because
+        // it has to ask first (see tui.rs).
         "prune" => {
-            let apply = args.iter().any(|a| a == "--apply");
             let cands = crate::prune::candidates();
-            if cands.is_empty() {
-                out.push_str("nothing to prune\n");
-                return Ok(out);
+            out.push_str(&prune_list_text(&cands));
+            if !cands.is_empty() {
+                out.push_str("dry-run — `:prune --apply` asks for confirmation, then deletes\n");
             }
-            let mut total: u64 = 0;
-            for c in &cands {
-                out.push_str(&format!(
-                    "{:>10}  {}  {}\n",
-                    disk::human(c.bytes),
-                    c.label(),
-                    c.desc
-                ));
-                total += c.bytes;
-            }
-            out.push_str(&format!(
-                "\n{} candidates, ~{} reclaimable\n",
-                cands.len(),
-                disk::human(total)
-            ));
-            if !apply {
-                out.push_str("dry-run — run `:prune --apply` to delete\n");
-                return Ok(out);
-            }
-            let mut freed: u64 = 0;
-            for c in &cands {
-                match crate::prune::apply(c) {
-                    Ok(b) => {
-                        freed += b;
-                        out.push_str(&format!("  freed {} ({})\n", disk::human(b), c.label()));
-                    }
-                    Err(e) => out.push_str(&format!("  FAILED {}: {e:#}\n", c.label())),
-                }
-            }
-            out.push_str(&format!("freed {}\n", disk::human(freed)));
         }
         "history" => {
             let snaps = state::load_recent(10)?;
@@ -135,23 +107,12 @@ pub fn run(cmd: &str, args: &[String]) -> Result<String> {
         "smart" => {
             let infos = crate::smart::all();
             if infos.is_empty() {
-                out.push_str("smartctl not installed — install smartmontools\n");
+                out.push_str(crate::smart::empty_reason());
+                out.push('\n');
             } else {
                 for info in &infos {
-                    out.push_str(&format!(
-                        "{:<12} {:<10} temp={}  wear={}  power-on-hours={}\n",
-                        info.device,
-                        info.label(),
-                        info.temperature_c
-                            .map(|t| format!("{t:.0}°C"))
-                            .unwrap_or_else(|| "--".into()),
-                        info.wear_pct
-                            .map(|w| format!("{w}%"))
-                            .unwrap_or_else(|| "--".into()),
-                        info.power_on_hours
-                            .map(|h| h.to_string())
-                            .unwrap_or_else(|| "--".into())
-                    ));
+                    out.push_str(&info.line());
+                    out.push('\n');
                 }
             }
         }
@@ -182,6 +143,49 @@ pub fn run(cmd: &str, args: &[String]) -> Result<String> {
     Ok(out)
 }
 
+/// What pruning would delete, with a total.
+pub fn prune_list_text(cands: &[Candidate]) -> String {
+    if cands.is_empty() {
+        return "nothing to prune\n".into();
+    }
+    let total: u64 = cands.iter().map(|c| c.bytes).sum();
+    let mut out = format!(
+        "{} candidates, ~{} reclaimable\n",
+        cands.len(),
+        disk::human(total)
+    );
+    for c in cands {
+        out.push_str(&format!(
+            "{:>10}  {}  {}\n",
+            disk::human(c.bytes),
+            c.label(),
+            c.desc
+        ));
+    }
+    out
+}
+
+/// DELETES exactly the given candidates and reports the result.
+pub fn prune_apply_text(cands: &[Candidate]) -> String {
+    let mut out = String::new();
+    let mut freed: u64 = 0;
+    for c in cands {
+        match crate::prune::apply(c, ToolOutput::Capture) {
+            Ok(a) => {
+                freed += a.bytes;
+                out.push_str(&format!("  freed {} ({})", disk::human(a.bytes), c.label()));
+                if let Some(note) = a.note {
+                    out.push_str(&format!(" — {note}"));
+                }
+                out.push('\n');
+            }
+            Err(e) => out.push_str(&format!("  FAILED {}: {e:#}\n", c.label())),
+        }
+    }
+    out.push_str(&format!("freed {} (estimated)\n", disk::human(freed)));
+    out
+}
+
 pub const HELP: &str = "\
 commands (type : then Enter):
   :status [--no-record]   drive gauges + inodes (appends history snapshot)
@@ -189,7 +193,7 @@ commands (type : then Enter):
   :scan [mount]           top dirs + biggest files (default: all drives)
   :writers [mount]        processes with open files (default: all drives)
   :prune                  safe cleanup candidates (dry-run)
-  :prune --apply          actually delete (allowlist only)
+  :prune --apply          list, ask, then delete (allowlist only)
   :history                growth since previous snapshot
   :smart                  SMART health (needs root for most drives)
   :doctor                 threshold alerts: disk/inode/temp/swap/load
@@ -259,7 +263,7 @@ pub fn cmd_sys_text(args: &[String]) -> Result<String> {
             io.writes
         ));
     }
-    out.push_str("-- top processes --\n");
+    out.push_str("-- top processes (CPU now, 100% = one core) --\n");
     for p in crate::system::top_processes(procs)? {
         out.push_str(&format!(
             "  {:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]\n",

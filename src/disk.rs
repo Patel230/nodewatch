@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mount {
@@ -23,11 +24,14 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Percent used the way `df` reports it: of the space ordinary users can
+    /// have (ext4 keeps ~5% back for root), rounded up. 100 means "full".
     pub fn used_pct(&self) -> f64 {
-        if self.size == 0 {
+        let usable = self.used as u128 + self.avail as u128;
+        if usable == 0 {
             return 0.0;
         }
-        self.used as f64 / self.size as f64 * 100.0
+        (self.used as u128 * 100).div_ceil(usable) as f64
     }
     pub fn inode_pct(&self) -> f64 {
         if self.inodes == 0 {
@@ -181,39 +185,74 @@ pub struct DirSize {
     pub bytes: u64,
 }
 
-/// Largest top-level children of root, by bytes. Walks with walkdir; skips
-/// unreadable entries and .git internals beyond counting them in size.
+/// Largest top-level children of root, by bytes. Stays on root's filesystem,
+/// so `/` leaves out other drives and /proc. Skips unreadable entries.
 pub fn top_dirs(root: &str, max: usize) -> Result<Vec<DirSize>> {
-    let mut sizes: Vec<(String, u64)> = Vec::new();
-    for child in fs::read_dir(root).with_context(|| format!("read_dir {root}"))? {
-        let child = child?;
-        if !child.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let path = child.path();
-        let mut total: u64 = 0;
-        for e in walkdir::WalkDir::new(&path).follow_links(false) {
-            let Ok(e) = e else { continue };
-            if e.file_type().is_file() {
-                if let Ok(md) = e.metadata() {
-                    total += md.len();
-                }
-            }
-        }
-        sizes.push((path.to_string_lossy().into_owned(), total));
-    }
-    sizes.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
-    Ok(sizes
-        .into_iter()
-        .take(max)
-        .map(|(path, bytes)| DirSize { path, bytes })
-        .collect())
+    let never = AtomicBool::new(false);
+    Ok(top_dirs_cancellable(root, max, &never)?.unwrap_or_default())
 }
 
-/// Biggest regular files under root.
+/// `top_dirs` that gives up and returns None soon after `cancel` is set.
+pub fn top_dirs_cancellable(
+    root: &str,
+    max: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<DirSize>>> {
+    fs::read_dir(root).with_context(|| format!("read_dir {root}"))?;
+    let mut sizes: Vec<(String, u64)> = Vec::new();
+    // The walk is depth-first, so everything after a top-level directory
+    // belongs to it until the next depth-1 entry.
+    for e in walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .same_file_system(true)
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Ok(e) = e else { continue };
+        if e.depth() == 1 {
+            // Mountpoints are yielded but not entered; do not list them as 0B.
+            if e.file_type().is_dir() && same_device(root, e.path()) {
+                sizes.push((e.path().to_string_lossy().into_owned(), 0));
+            }
+        } else if e.file_type().is_file() {
+            if let (Ok(md), Some(top)) = (e.metadata(), sizes.last_mut()) {
+                top.1 += md.len();
+            }
+        }
+    }
+    sizes.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
+    Ok(Some(
+        sizes
+            .into_iter()
+            .take(max)
+            .map(|(path, bytes)| DirSize { path, bytes })
+            .collect(),
+    ))
+}
+
+#[cfg(unix)]
+fn same_device(a: &str, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => true, // cannot tell; keep it listed
+    }
+}
+
+#[cfg(not(unix))]
+fn same_device(_: &str, _: &std::path::Path) -> bool {
+    true
+}
+
+/// Biggest regular files under root, on the same filesystem.
 pub fn largest_files(root: &str, n: usize) -> Result<Vec<DirSize>> {
     let mut files: Vec<(String, u64)> = Vec::new();
-    for e in walkdir::WalkDir::new(root).follow_links(false) {
+    for e in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .same_file_system(true)
+    {
         let Ok(e) = e else { continue };
         if e.file_type().is_file() {
             if let Ok(md) = e.metadata() {
@@ -271,6 +310,62 @@ mod tests {
     fn scan_finds_root() {
         let ms = scan().unwrap();
         assert!(ms.iter().any(|m| m.mountpoint == "/"));
+    }
+    fn stats(used: u64, avail: u64, size: u64) -> Stats {
+        Stats {
+            mount: Mount {
+                device: "/dev/x".into(),
+                mountpoint: "/x".into(),
+                fstype: "ext4".into(),
+                options: String::new(),
+            },
+            size,
+            used,
+            avail,
+            inodes: 0,
+            inodes_used: 0,
+        }
+    }
+    #[test]
+    fn used_pct_matches_df_with_reserved_blocks() {
+        // 5 of 100 blocks reserved for root: full for users at 95 used.
+        assert_eq!(stats(95, 0, 100).used_pct(), 100.0);
+        // Real numbers from a drive df calls 94%; used/size would say 89%.
+        let gb = 1_000_000_000;
+        assert_eq!(stats(445 * gb, 31 * gb, 502 * gb).used_pct(), 94.0);
+        assert_eq!(stats(0, 0, 0).used_pct(), 0.0);
+        assert_eq!(stats(0, 10, 10).used_pct(), 0.0);
+    }
+    #[test]
+    fn top_dirs_sums_each_child_and_can_cancel() {
+        let root = std::env::temp_dir().join(format!("nodewatch-top-{}", std::process::id()));
+        fs::create_dir_all(root.join("big/nested")).unwrap();
+        fs::create_dir_all(root.join("small")).unwrap();
+        fs::write(root.join("big/a"), [0u8; 100]).unwrap();
+        fs::write(root.join("big/nested/b"), [0u8; 200]).unwrap();
+        fs::write(root.join("small/c"), [0u8; 10]).unwrap();
+        fs::write(root.join("loose"), [0u8; 999]).unwrap();
+        let path = root.to_str().unwrap();
+        let got = top_dirs(path, 10).unwrap();
+        let cancelled = top_dirs_cancellable(path, 10, &AtomicBool::new(true)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let sizes: Vec<u64> = got.iter().map(|d| d.bytes).collect();
+        assert_eq!(sizes, [300, 10]);
+        assert!(got[0].path.ends_with("big") && got[1].path.ends_with("small"));
+        assert!(cancelled.is_none());
+        assert!(top_dirs(path, 10).is_err(), "missing root is an error");
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn top_dirs_leaves_out_other_filesystems() {
+        // /dev is small and normally has /dev/shm or /dev/pts mounted in it.
+        for d in top_dirs("/dev", 1000).unwrap() {
+            assert!(
+                same_device("/dev", std::path::Path::new(&d.path)),
+                "{}",
+                d.path
+            );
+        }
     }
     #[test]
     fn stat_root_sane() {

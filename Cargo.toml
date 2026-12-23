@@ -4,6 +4,11 @@ version = "0.2.0"
 edition = "2021"
 description = "Know your machine — full-machine disk, CPU, RAM, process and hygiene monitor"
 license = "MIT"
+homepage = "https://github.com/Patel230/nodewatch"
+repository = "https://github.com/Patel230/nodewatch"
+keywords = ["disk", "monitor", "tui", "system", "health"]
+categories = ["command-line-utilities", "os"]
+exclude = [".github", "dist", "target", ".cargo"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

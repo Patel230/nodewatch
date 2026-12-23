@@ -1,7 +1,7 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Install nodewatch from the latest GitHub Release (Linux).
 # Usage: curl -fsSL https://raw.githubusercontent.com/Patel230/nodewatch/master/install.sh | sh
-set -euo pipefail
+set -eu
 REPO="Patel230/nodewatch"
 BIN_DIR="${HOME}/.local/bin"
 case "$(uname -m)" in
