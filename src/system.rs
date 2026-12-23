@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -56,19 +57,6 @@ pub struct Device {
     pub wear_pct: Option<u8>,
     pub temp_c: Option<f64>,
     pub firmware: String,
-}
-
-impl Device {
-    pub fn wear_label(&self) -> String {
-        self.wear_pct
-            .map(|w| format!("{w}% used"))
-            .unwrap_or_else(|| "--".into())
-    }
-    pub fn temp_label(&self) -> String {
-        self.temp_c
-            .map(|t| format!("{t:.0}°C"))
-            .unwrap_or_else(|| "--".into())
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -137,15 +125,20 @@ fn read_cpu() -> Result<CpuInfo> {
         .lines()
         .find(|l| l.starts_with("model name"))
         .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
-        .unwrap_or_default();
-    // "cpu cores" appears once per logical CPU; take the first value.
-    let cores: usize = info
-        .lines()
-        .find(|l| l.starts_with("cpu cores"))
-        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().parse().ok()))
-        .flatten()
-        .unwrap_or(1);
+        .unwrap_or_else(|| "unknown model".into());
     let threads = info.lines().filter(|l| l.starts_with("processor")).count();
+    // /proc/cpuinfo has no core count on ARM; sysfs does.
+    let cores = (0..threads)
+        .filter_map(|i| {
+            let id = |f| {
+                let p = format!("/sys/devices/system/cpu/cpu{i}/topology/{f}");
+                fs::read_to_string(p).ok()
+            };
+            Some((id("physical_package_id")?, id("core_id")?))
+        })
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    let cores = if cores == 0 { threads } else { cores };
     let max_mhz = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -301,9 +294,11 @@ fn read_devices() -> Vec<Device> {
         let serial = read_sysfs(&format!("{base}/device/serial"));
         let firmware = read_sysfs(&format!("{base}/device/rev"));
         let transport = read_sysfs(&format!("{base}/device/transport"));
+        // sdX says nothing about the bus; the device path does.
+        let on_usb = fs::canonicalize(&base).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
         let kind = if name.starts_with("nvme") {
             "nvme"
-        } else if transport == "usb" {
+        } else if transport == "usb" || on_usb {
             "usb"
         } else if transport == "ata" || name.starts_with('s') {
             "sata"
@@ -345,19 +340,68 @@ fn read_sysfs(p: &str) -> String {
         .unwrap_or_default()
 }
 
-/// NVMe wear/temp from /sys/class/nvme (best-effort; most fields need
-/// root or are absent on some kernels — returns None gracefully).
+/// NVMe temperature from the drive's hwmon entry. The kernel does not expose
+/// wear; `smart` reads that, as root.
 #[cfg(target_os = "linux")]
 fn nvme_health(name: &str) -> (Option<u8>, Option<f64>) {
-    let base = format!("/sys/class/nvme/{name}");
-    let wear = fs::read_to_string(format!("{base}/percentage_used"))
-        .ok()
-        .and_then(|v| v.trim().parse::<u8>().ok());
-    let temp = fs::read_to_string(format!("{base}/temperature"))
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|milli| milli as f64 / 1000.0);
-    (wear, temp)
+    let temp = fs::read_dir(format!("/sys/block/{name}/device"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("hwmon"))
+        .find_map(|e| {
+            let milli = fs::read_to_string(e.path().join("temp1_input")).ok()?;
+            Some(milli.trim().parse::<i64>().ok()? as f64 / 1000.0)
+        });
+    (None, temp)
+}
+
+/// (idle, total) CPU ticks since boot. None off Linux.
+pub fn cpu_ticks() -> Option<(u64, u64)> {
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let vals: Vec<u64> = stat
+        .lines()
+        .next()?
+        .split_whitespace()
+        .skip(1)
+        .take(8) // guest time is already inside user time
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    Some((vals.get(3)? + vals.get(4)?, vals.iter().sum()))
+}
+
+/// CPU use of the whole machine between two readings, 0 to 100.
+pub fn cpu_pct_between(before: (u64, u64), after: (u64, u64)) -> Option<f64> {
+    let total = after.1.checked_sub(before.1).filter(|t| *t > 0)?;
+    let idle = after.0.saturating_sub(before.0).min(total);
+    Some((1.0 - idle as f64 / total as f64) * 100.0)
+}
+
+/// What a sensor measures, in words.
+pub fn sensor_label(sensor: &str) -> String {
+    let kind = sensor
+        .split_once('(')
+        .map_or(sensor, |(_, k)| k.trim_end_matches(')'));
+    match kind {
+        "x86_pkg_temp" | "cpu-thermal" | "cpu_thermal" => "CPU".into(),
+        "acpitz" => "mainboard".into(),
+        k if k.starts_with("iwlwifi") => "Wi-Fi".into(),
+        k => k.to_string(),
+    }
+}
+
+/// Longest command line worth passing on.
+pub const MAX_COMMAND: usize = 300;
+
+/// Command line of a process, secrets masked. None if it has none or is gone.
+pub fn command_line(pid: u32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|c| *c == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    (!args.is_empty()).then(|| crate::redact::redact(&args))
 }
 
 #[cfg(target_os = "linux")]
@@ -394,13 +438,39 @@ pub struct ProcStat {
 /// Shortest window that gives a usable CPU rate (ticks are 10 ms).
 pub const MIN_CPU_WINDOW: Duration = Duration::from_millis(500);
 
-/// Top processes by current CPU use, measured over a short sample.
-/// 100% is one full core.
-pub fn top_processes(n: usize) -> Result<Vec<ProcStat>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ProcSort {
+    Cpu,
+    Mem,
+}
+
+/// A short sample of what the machine is doing now.
+pub struct Activity {
+    /// Whole machine, 0 to 100. None off Linux.
+    pub cpu_pct: Option<f64>,
+    pub procs: Vec<ProcStat>,
+}
+
+/// Measure for `MIN_CPU_WINDOW` and return the top `n` processes.
+pub fn activity(n: usize, by: ProcSort) -> Activity {
     let mut sampler = ProcSampler::new();
     sampler.sample(n);
+    let before = cpu_ticks();
     std::thread::sleep(MIN_CPU_WINDOW);
-    Ok(sampler.sample(n).unwrap_or_default())
+    let after = cpu_ticks();
+    let keep = match by {
+        ProcSort::Cpu => n,
+        ProcSort::Mem => usize::MAX,
+    };
+    let mut procs = sampler.sample(keep).unwrap_or_default();
+    if by == ProcSort::Mem {
+        procs.sort_by_key(|p| std::cmp::Reverse(p.rss_kb));
+        procs.truncate(n);
+    }
+    Activity {
+        cpu_pct: before.zip(after).and_then(|(b, a)| cpu_pct_between(b, a)),
+        procs,
+    }
 }
 
 /// The parts of /proc/<pid>/stat we use.
@@ -586,7 +656,10 @@ impl SystemInfo {
             ),
             kernel: sysinfo::System::kernel_version().unwrap_or_default(),
             uptime_secs: sysinfo::System::uptime(),
-            load: [0.0; 3],
+            load: {
+                let l = sysinfo::System::load_average();
+                [l.one, l.five, l.fifteen]
+            },
             cpu: CpuInfo {
                 model: sys
                     .cpus()
@@ -688,17 +761,25 @@ mod tests {
         assert!(!s.hostname.is_empty(), "hostname");
         assert!(s.cpu.threads > 0, "threads");
         assert!(s.mem.total > 0, "mem");
-        assert!(
-            s.devices.iter().any(|d| d.name.starts_with("nvme")),
-            "nvme device present"
-        );
+        let ram: Vec<u64> = activity(50, ProcSort::Mem)
+            .procs
+            .iter()
+            .map(|p| p.rss_kb)
+            .collect();
+        assert!(ram.is_sorted_by(|a, b| a >= b));
+    }
+    #[test]
+    fn cpu_use_between_readings() {
+        assert_eq!(cpu_pct_between((100, 1000), (150, 1200)), Some(75.0));
+        assert_eq!(cpu_pct_between((100, 1000), (100, 1000)), None);
+        assert_eq!(cpu_pct_between((100, 1000), (90, 900)), None);
     }
     #[test]
     fn top_processes_includes_self() {
         // Self may be low-CPU and fall out of a small top-N; use a large N.
         // NUC runs thousands of processes; an idle test binary ranks below
         // top-N by CPU. Request all and assert self is present.
-        let p = top_processes(100_000).unwrap();
+        let p = activity(100_000, ProcSort::Cpu).procs;
         assert!(!p.is_empty(), "no processes parsed");
         assert!(
             p.iter().any(|x| x.pid == std::process::id()),
@@ -762,21 +843,21 @@ mod tests {
         assert_eq!(pct(99), 0.0);
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn sampler_needs_a_baseline() {
         let mut s = ProcSampler::new();
         assert!(s.sample(5).is_none());
+        // Times are set by hand: a busy machine can pause between two calls.
+        let now = Instant::now();
+        s.prev.as_mut().unwrap().started = now + Duration::from_secs(60);
         assert!(s.sample(5).is_none(), "window too short");
+        s.prev.as_mut().unwrap().started = now - MIN_CPU_WINDOW;
+        assert!(s.sample(5).is_some());
     }
     #[test]
     fn fmt_uptime_cases() {
         assert_eq!(fmt_uptime(60), "1m");
         assert_eq!(fmt_uptime(3600), "1h 0m");
         assert_eq!(fmt_uptime(90061), "1d 1h 1m");
-    }
-    #[test]
-    fn disk_io_has_nvme() {
-        assert!(disk_io()
-            .iter()
-            .any(|d| d.device.starts_with("nvme") || d.device.starts_with('s')));
     }
 }

@@ -1,164 +1,407 @@
-//! System health checks: threshold alerts for disks, inodes, temps,
-//! swap and load. Pure function over already-collected state so it is
-//! unit-testable without touching the hardware.
+//! Health checks against thresholds: drives, inodes, temperatures, swap,
+//! load and SMART. Each result says what was measured, the limits, and what
+//! to run next. Anything that could not be measured is reported as unknown,
+//! never left out: silence would read as healthy.
 
-use crate::{disk, system};
+use crate::smart::SmartInfo;
+use crate::{disk, smart, system};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Severity {
     Ok,
+    /// Could not be measured.
+    Unknown,
     Warn,
     Crit,
 }
 
+impl Severity {
+    /// Most urgent first.
+    fn rank(self) -> u8 {
+        match self {
+            Severity::Crit => 0,
+            Severity::Warn => 1,
+            Severity::Unknown => 2,
+            Severity::Ok => 3,
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            Severity::Ok => "OK",
+            Severity::Unknown => " ?? ",
+            Severity::Warn => "WARN",
+            Severity::Crit => "CRIT",
+        }
+    }
+}
+
+/// A command worth running next. None of them change anything.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Next {
+    pub command: String,
+    pub why: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
+    /// Stable across runs, such as `disk:/`.
+    pub id: String,
     pub name: String,
     pub severity: Severity,
     pub detail: String,
+    /// The measurement behind the verdict, in `unit`.
+    pub value: Option<f64>,
+    pub unit: Option<&'static str>,
+    pub warn_at: Option<f64>,
+    pub crit_at: Option<f64>,
+    /// Advice that is not a command.
+    pub advice: Option<&'static str>,
+    pub next: Vec<Next>,
 }
 
 impl Check {
-    fn new(name: impl Into<String>, severity: Severity, detail: impl Into<String>) -> Self {
+    fn new(id: impl Into<String>, name: impl Into<String>, severity: Severity) -> Self {
         Self {
+            id: id.into(),
             name: name.into(),
             severity,
-            detail: detail.into(),
+            detail: String::new(),
+            value: None,
+            unit: None,
+            warn_at: None,
+            crit_at: None,
+            advice: None,
+            next: Vec::new(),
         }
+    }
+    /// Judge `value` against limits (reaching one is enough).
+    fn measured(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        (value, unit): (f64, &'static str),
+        (warn, crit): (f64, f64),
+    ) -> Self {
+        Self {
+            value: Some((value * 10.0).round() / 10.0),
+            unit: Some(unit),
+            warn_at: Some(warn),
+            crit_at: Some(crit),
+            ..Self::new(id, name, sev(value, warn, crit))
+        }
+    }
+    fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+    fn advice(mut self, advice: &'static str) -> Self {
+        if self.is_problem() {
+            self.advice = Some(advice);
+        }
+        self
+    }
+    /// Suggested only if there is something to look into.
+    fn next(mut self, command: impl Into<String>, why: &str) -> Self {
+        if self.severity != Severity::Ok {
+            self.next.push(Next {
+                command: command.into(),
+                why: why.into(),
+            });
+        }
+        self
+    }
+    pub fn is_problem(&self) -> bool {
+        matches!(self.severity, Severity::Warn | Severity::Crit)
     }
 }
 
 /// Thresholds (percent unless noted). Tuned for a heavily-loaded NUC.
 #[derive(Debug, Clone, Copy)]
 pub struct Thresholds {
-    pub disk_warn: f64,
-    pub disk_crit: f64,
-    pub inode_warn: f64,
-    pub inode_crit: f64,
-    pub temp_warn_c: f64,
-    pub temp_crit_c: f64,
-    pub swap_warn: f64,
-    pub swap_crit: f64,
-    pub load_warn_x: f64, // load1 > load_warn_x * threads
-    pub load_crit_x: f64,
+    pub disk: (f64, f64),
+    pub inode: (f64, f64),
+    pub temp_c: (f64, f64),
+    /// Drives throttle and wear out at lower temperatures than CPUs.
+    pub drive_temp_c: (f64, f64),
+    pub swap: (f64, f64),
+    /// Times the number of CPU threads.
+    pub load_x: (f64, f64),
+    pub wear: (f64, f64),
 }
 
 impl Default for Thresholds {
     fn default() -> Self {
         Self {
-            disk_warn: 85.0,
-            disk_crit: 95.0,
-            inode_warn: 70.0,
-            inode_crit: 90.0,
-            temp_warn_c: 85.0,
-            temp_crit_c: 95.0,
-            swap_warn: 80.0,
-            swap_crit: 95.0,
-            load_warn_x: 1.0,
-            load_crit_x: 2.0,
+            disk: (85.0, 95.0),
+            inode: (70.0, 90.0),
+            temp_c: (85.0, 95.0),
+            drive_temp_c: (75.0, 85.0),
+            swap: (80.0, 95.0),
+            load_x: (1.0, 2.0),
+            wear: (75.0, 90.0),
         }
     }
 }
 
-fn sev(pct: f64, warn: f64, crit: f64) -> Severity {
-    if pct >= crit {
+fn sev(value: f64, warn: f64, crit: f64) -> Severity {
+    if value >= crit {
         Severity::Crit
-    } else if pct >= warn {
+    } else if value >= warn {
         Severity::Warn
     } else {
         Severity::Ok
     }
 }
 
-pub fn run(thresholds: Thresholds) -> Vec<Check> {
-    let mut out = Vec::new();
-    if let Ok(stats) = disk::all_stats() {
-        for st in &stats {
-            let p = st.used_pct();
-            let s = sev(p, thresholds.disk_warn, thresholds.disk_crit);
-            out.push(Check::new(
-                format!("disk {}", st.mount.mountpoint),
-                s,
-                format!(
-                    "{:.0}% used ({} / {}, {} free)",
-                    p,
-                    disk::human(st.used),
-                    disk::human(st.size),
-                    disk::human(st.avail)
-                ),
-            ));
-            let ip = st.inode_pct();
-            let s = sev(ip, thresholds.inode_warn, thresholds.inode_crit);
-            out.push(Check::new(
-                format!("inodes {}", st.mount.mountpoint),
-                s,
-                format!("{ip:.0}% used"),
-            ));
-        }
+/// Quote a path for a shell if it needs it.
+pub fn quote(s: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+:@%,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
-    if let Ok(sys) = system::SystemInfo::load_all() {
-        for (zone, t) in &sys.temps {
-            let s = if *t >= thresholds.temp_crit_c {
-                Severity::Crit
-            } else if *t >= thresholds.temp_warn_c {
-                Severity::Warn
-            } else {
-                Severity::Ok
-            };
-            out.push(Check::new(format!("temp {zone}"), s, format!("{t:.0}°C")));
-        }
-        if sys.swap.total > 0 {
-            let p = sys.swap.used as f64 / sys.swap.total as f64 * 100.0;
-            out.push(Check::new(
-                "swap",
-                sev(p, thresholds.swap_warn, thresholds.swap_crit),
-                format!(
-                    "{:.0}% used ({} / {})",
-                    p,
-                    disk::human(sys.swap.used),
-                    disk::human(sys.swap.total)
-                ),
-            ));
-        }
-        let load = sys.load[0];
-        let threads = sys.cpu.threads.max(1) as f64;
-        let s = if load > thresholds.load_crit_x * threads {
-            Severity::Crit
-        } else if load > thresholds.load_warn_x * threads {
-            Severity::Warn
-        } else {
-            Severity::Ok
-        };
-        out.push(Check::new(
-            "load",
-            s,
-            format!("{load:.1} ({} threads)", sys.cpu.threads),
-        ));
-        for d in &sys.devices {
-            if let Some(w) = d.wear_pct {
-                let s = if w >= 90 {
-                    Severity::Crit
-                } else if w >= 75 {
-                    Severity::Warn
-                } else {
-                    Severity::Ok
-                };
-                out.push(Check::new(
-                    format!("wear {}", d.name),
-                    s,
-                    format!("{w}% used"),
-                ));
+}
+
+/// Measure everything, most urgent first.
+pub fn run(t: Thresholds) -> Vec<Check> {
+    check(
+        &t,
+        disk::readings().map_err(|e| format!("{e:#}")),
+        system::SystemInfo::load_all().map_err(|e| format!("{e:#}")),
+        &smart::all(),
+    )
+}
+
+/// The same, from readings already taken.
+pub fn check(
+    t: &Thresholds,
+    disks: Result<disk::Readings, String>,
+    sys: Result<system::SystemInfo, String>,
+    smart: &[SmartInfo],
+) -> Vec<Check> {
+    let mut out = Vec::new();
+    match disks {
+        Ok(r) if !r.mounts.is_empty() || !r.failed.is_empty() => {
+            let all = r.mounts;
+            for (mount, why) in &r.failed {
+                let id = format!("disk:{mount}");
+                out.push(
+                    Check::new(id, format!("disk {mount}"), Severity::Unknown)
+                        .detail(format!("mounted, but could not be read: {why}")),
+                );
+            }
+            for st in all.iter().filter(|s| s.alias_of.is_none()) {
+                check_drive(t, st, &disk::aliases(&all, &st.mount.mountpoint), &mut out);
             }
         }
+        Ok(_) => out.push(
+            Check::new("disks", "drives", Severity::Unknown).detail("no mounted drives found"),
+        ),
+        Err(e) => out.push(
+            Check::new("disks", "drives", Severity::Unknown).detail(format!("not checked: {e}")),
+        ),
     }
+    match sys {
+        Ok(sys) => check_system(t, &sys, &mut out),
+        Err(e) => out.push(
+            Check::new("system", "memory, load and temperature", Severity::Unknown)
+                .detail(format!("not checked: {e}")),
+        ),
+    }
+    check_smart(t, smart, &mut out);
+    out.sort_by_key(|c| c.severity.rank());
     out
 }
 
-pub fn exit_code(checks: &[Check]) -> i32 {
-    if checks.iter().any(|c| c.severity == Severity::Crit) {
+fn check_drive(t: &Thresholds, st: &disk::Stats, also: &[&str], out: &mut Vec<Check>) {
+    let mount = &st.mount.mountpoint;
+    let path = quote(mount);
+    let also = match also {
+        [] => String::new(),
+        a => format!(" (also mounted at {})", a.join(", ")),
+    };
+    out.push(
+        Check::measured(
+            format!("disk:{mount}"),
+            format!("disk {mount}"),
+            (st.used_pct(), "%"),
+            t.disk,
+        )
+        .detail(format!(
+            "{:.0}% full, {} free of {}{also}",
+            st.used_pct(),
+            disk::human(st.avail),
+            disk::human(st.size)
+        ))
+        .next("nodewatch prune", "lists what is safe to delete")
+        .next(
+            format!("nodewatch scan {path}"),
+            "shows what uses the space",
+        )
+        .next(
+            format!("nodewatch writers {path}"),
+            "shows what is writing there now",
+        ),
+    );
+    if let Some(pct) = st.inode_pct() {
+        out.push(
+            Check::measured(
+                format!("inodes:{mount}"),
+                format!("inodes {mount}"),
+                (pct, "%"),
+                t.inode,
+            )
+            .detail(format!("{pct:.0}% of file slots used{also}"))
+            .next(
+                format!("nodewatch scan {path} --by files"),
+                "finds folders with very many small files",
+            ),
+        );
+    }
+}
+
+fn check_system(t: &Thresholds, sys: &system::SystemInfo, out: &mut Vec<Check>) {
+    if sys.temps.is_empty() {
+        out.push(
+            Check::new("temp", "temperature", Severity::Unknown)
+                .detail("not checked: no sensors found"),
+        );
+    }
+    for (sensor, c) in &sys.temps {
+        let zone = sensor.split(' ').next().unwrap_or(sensor);
+        out.push(
+            Check::measured(
+                format!("temp:{zone}"),
+                format!("temperature {}", system::sensor_label(sensor)),
+                (*c, "°C"),
+                t.temp_c,
+            )
+            .detail(format!("{c:.0}°C (warns at {:.0}°C)", t.temp_c.0))
+            .advice("usually follows load; if it stays high when idle, check the fan and vents"),
+        );
+    }
+    for d in &sys.devices {
+        if let Some(c) = d.temp_c {
+            out.push(
+                Check::measured(
+                    format!("temp:{}", d.name),
+                    format!("temperature {}", d.name),
+                    (c, "°C"),
+                    t.drive_temp_c,
+                )
+                .detail(format!("{c:.0}°C (warns at {:.0}°C)", t.drive_temp_c.0))
+                .advice("heavy disk use heats drives; if it stays high, improve airflow"),
+            );
+        }
+    }
+    if sys.swap.total > 0 {
+        let pct = sys.swap.used as f64 / sys.swap.total as f64 * 100.0;
+        out.push(
+            Check::measured("swap", "swap", (pct, "%"), t.swap)
+                .detail(format!(
+                    "{pct:.0}% used ({} of {}), {} memory available",
+                    disk::human(sys.swap.used),
+                    disk::human(sys.swap.total),
+                    disk::human(sys.mem.available)
+                ))
+                .next("nodewatch sys --by mem", "shows what uses the most memory"),
+        );
+    }
+    if cfg!(not(unix)) {
+        out.push(
+            Check::new("load", "load", Severity::Unknown)
+                .detail("not checked: this system does not measure it"),
+        );
+    } else {
+        let threads = sys.cpu.threads.max(1) as f64;
+        let limits = (t.load_x.0 * threads, t.load_x.1 * threads);
+        out.push(
+            Check::measured("load", "load", (sys.load[0], "tasks"), limits)
+                .detail(format!(
+                    "{:.0} tasks running or waiting, for {threads} CPU threads",
+                    sys.load[0]
+                ))
+                .next("nodewatch sys", "shows the busiest processes")
+                .next("nodewatch io", "shows whether a drive is the bottleneck"),
+        );
+    }
+}
+
+fn check_smart(t: &Thresholds, drives: &[SmartInfo], out: &mut Vec<Check>) {
+    if drives.is_empty() {
+        out.push(
+            Check::new("smart", "drive health", Severity::Unknown)
+                .detail("not checked: no drives that report it were found"),
+        );
+    }
+    let mut unread: Vec<&SmartInfo> = Vec::new();
+    for d in drives {
+        let id = |k: &str| format!("{k}:{}", d.device);
+        let name = format!("health {}", d.device);
+        match d.passed {
+            Some(false) => out.push(
+                Check::new(id("smart"), name, Severity::Crit)
+                    .detail("SMART says this drive is failing")
+                    .advice("back up its data now and replace the drive"),
+            ),
+            _ if !d.warnings.is_empty() => out.push(
+                Check::new(id("smart"), name, Severity::Warn)
+                    .detail(format!("SMART: {}", d.warnings.join("; ")))
+                    .advice("make sure its data is backed up, and watch for changes"),
+            ),
+            Some(true) => {
+                out.push(Check::new(id("smart"), name, Severity::Ok).detail("SMART passed"))
+            }
+            None => unread.push(d),
+        }
+        if let Some(w) = d.wear_pct {
+            out.push(
+                Check::measured(
+                    id("wear"),
+                    format!("wear {}", d.device),
+                    (w as f64, "%"),
+                    t.wear,
+                )
+                .detail(format!("{w}% of its rated life used"))
+                .advice("plan to replace the drive"),
+            );
+        }
+    }
+    if let Some(first) = unread.first() {
+        let names: Vec<&str> = unread.iter().map(|d| d.device.as_str()).collect();
+        let check = Check::new("smart", "drive health", Severity::Unknown);
+        out.push(if unread.iter().any(|d| d.needs_root) {
+            check
+                .detail(format!("not checked for {}: needs root", names.join(", ")))
+                .next("sudo nodewatch smart", "reads drive health")
+        } else {
+            check.detail(format!(
+                "not checked for {}: {}",
+                names.join(", "),
+                first.raw
+            ))
+        });
+    }
+}
+
+pub fn count(checks: &[Check], s: Severity) -> usize {
+    checks.iter().filter(|c| c.severity == s).count()
+}
+
+/// The worst verdict: "crit", "warn" or "ok".
+pub fn overall(checks: &[Check]) -> &'static str {
+    match exit_code(checks) {
+        2 => "crit",
+        1 => "warn",
+        _ => "ok",
+    }
+}
+
+pub fn exit_code(checks: &[Check]) -> u8 {
+    if count(checks, Severity::Crit) > 0 {
         2
-    } else if checks.iter().any(|c| c.severity == Severity::Warn) {
+    } else if count(checks, Severity::Warn) > 0 {
         1
     } else {
         0
@@ -168,21 +411,118 @@ pub fn exit_code(checks: &[Check]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk::{Mount, Stats};
+
+    fn drive(mount: &str, used: u64, alias_of: Option<&str>) -> Stats {
+        Stats {
+            mount: Mount {
+                device: "/dev/x".into(),
+                mountpoint: mount.into(),
+                fstype: "vfat".into(),
+                options: String::new(),
+            },
+            size: 100,
+            used,
+            avail: 100 - used,
+            inodes: 0,
+            inodes_used: 0,
+            alias_of: alias_of.map(String::from),
+        }
+    }
+    fn smart(device: &str, passed: Option<bool>, needs_root: bool, wear: Option<u8>) -> SmartInfo {
+        SmartInfo {
+            device: device.into(),
+            passed,
+            temperature_c: None,
+            power_on_hours: None,
+            wear_pct: wear,
+            needs_root,
+            warnings: Vec::new(),
+            raw: String::new(),
+            status: String::new(),
+        }
+    }
+    fn find<'a>(checks: &'a [Check], id: &str) -> &'a Check {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no {id}"))
+    }
+
     #[test]
     fn severity_boundaries() {
         assert_eq!(sev(50.0, 85.0, 95.0), Severity::Ok);
-        assert_eq!(sev(90.0, 85.0, 95.0), Severity::Warn);
-        assert_eq!(sev(96.0, 85.0, 95.0), Severity::Crit);
+        assert_eq!(sev(85.0, 85.0, 95.0), Severity::Warn);
+        assert_eq!(sev(95.0, 85.0, 95.0), Severity::Crit);
     }
     #[test]
-    fn exit_code_levels() {
-        assert_eq!(exit_code(&[]), 0);
-        assert_eq!(exit_code(&[Check::new("x", Severity::Warn, "")]), 1);
-        assert_eq!(exit_code(&[Check::new("x", Severity::Crit, "")]), 2);
+    fn unmeasured_is_reported_not_hidden() {
+        let t = Thresholds::default();
+        let checks = check(
+            &t,
+            Err("no /proc".into()),
+            Err("no /proc".into()),
+            &[smart("/dev/sda", None, true, None)],
+        );
+        assert_eq!(checks.len(), 3);
+        assert!(checks.iter().all(|c| c.severity == Severity::Unknown));
+        assert!(find(&checks, "smart").detail.contains("needs root"));
+        assert_eq!(exit_code(&checks), 0, "unknown is not a failure");
+        let none = check(&t, Ok(Default::default()), Err(String::new()), &[]);
+        assert_eq!(find(&none, "disks").severity, Severity::Unknown);
+        assert_eq!(find(&none, "smart").severity, Severity::Unknown);
+        let failed = disk::Readings {
+            failed: vec![("/usb".into(), "I/O error".into())],
+            ..Default::default()
+        };
+        let checks = check(&t, Ok(failed), Err(String::new()), &[]);
+        assert_eq!(find(&checks, "disk:/usb").severity, Severity::Unknown);
+    }
+    #[test]
+    fn problems_come_first_with_a_next_step() {
+        let disks = vec![
+            drive("/ok", 10, None),
+            drive("/my data", 97, None),
+            drive("/bind", 97, Some("/my data")),
+        ];
+        let checks = check(
+            &Thresholds::default(),
+            Ok(disk::Readings {
+                mounts: disks,
+                failed: Vec::new(),
+            }),
+            Err(String::new()),
+            &[
+                smart("/dev/sda", Some(false), false, None),
+                smart("/dev/nvme0n1", Some(true), false, Some(80)),
+            ],
+        );
+        assert!(checks[0].is_problem() && !checks.last().unwrap().is_problem());
+        let full = find(&checks, "disk:/my data");
+        assert_eq!((full.severity, full.value), (Severity::Crit, Some(97.0)));
+        assert!(full.detail.contains("also mounted at /bind"));
+        assert!(full
+            .next
+            .iter()
+            .any(|n| n.command == "nodewatch scan '/my data'"));
+        assert!(
+            !checks.iter().any(|c| c.id == "disk:/bind"),
+            "counted twice"
+        );
+        assert!(!checks.iter().any(|c| c.id.starts_with("inodes:")));
+        assert!(find(&checks, "disk:/ok").next.is_empty());
+        assert_eq!(find(&checks, "smart:/dev/sda").severity, Severity::Crit);
+        assert_eq!(find(&checks, "wear:/dev/nvme0n1").severity, Severity::Warn);
+        assert_eq!((exit_code(&checks), overall(&checks)), (2, "crit"));
+    }
+    #[test]
+    fn quoting() {
+        assert_eq!(quote("/mnt/a-b_1"), "/mnt/a-b_1");
+        assert_eq!(quote("/a b"), "'/a b'");
+        assert_eq!(quote("/it's; rm"), r"'/it'\''s; rm'");
     }
     #[test]
     fn doctor_runs_live() {
-        // Smoke: must not panic on the real machine.
-        let _ = run(Thresholds::default());
+        assert!(!run(Thresholds::default()).is_empty());
     }
 }

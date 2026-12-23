@@ -17,6 +17,9 @@ pub struct SmartInfo {
     #[serde(default)]
     pub warnings: Vec<String>,
     pub raw: String, // short human line for display
+    /// "passed", "failed", "needs_root" or "unavailable".
+    #[serde(default)]
+    pub status: String,
 }
 
 impl SmartInfo {
@@ -63,14 +66,25 @@ const EXIT_WARNINGS: [(i32, &str); 5] = [
     (1 << 7, "the self-test log contains errors"),
 ];
 
-/// Query one device. Returns None if smartctl is unavailable.
-pub fn query(device: &str) -> Option<SmartInfo> {
-    let out = Command::new("smartctl")
+/// Query one device.
+pub fn query(device: &str) -> SmartInfo {
+    match Command::new("smartctl")
         .args(["-H", "-A", "-i", "-j", "--", device])
+        .stdin(std::process::Stdio::null())
         .output()
-        .ok()?;
-    Some(parse(device, out.status.code(), &out.stdout))
+    {
+        Ok(out) => parse(device, out.status.code(), &out.stdout),
+        Err(e) => SmartInfo {
+            raw: match e.kind() {
+                std::io::ErrorKind::NotFound => NOT_INSTALLED.into(),
+                _ => format!("could not run smartctl: {e}"),
+            },
+            ..parse(device, None, b"")
+        },
+    }
 }
+
+const NOT_INSTALLED: &str = "smartctl is not installed; install smartmontools";
 
 /// Interpret smartctl's output. The exit status is a bitmask in which
 /// non-zero often means "drive has problems", not "could not read", so the
@@ -100,8 +114,15 @@ fn parse(device: &str, code: Option<i32>, stdout: &[u8]) -> SmartInfo {
         (None, None) => "smartctl was killed".to_string(),
     };
 
+    let status = match passed {
+        Some(true) => "passed",
+        Some(false) => "failed",
+        None if needs_root => "needs_root",
+        None => "unavailable",
+    };
     SmartInfo {
         device: device.into(),
+        status: status.into(),
         passed,
         temperature_c: v.pointer("/temperature/current").and_then(|t| t.as_f64()),
         power_on_hours: v.pointer("/power_on_time/hours").and_then(|h| h.as_u64()),
@@ -154,7 +175,7 @@ pub fn all() -> Vec<SmartInfo> {
             })
             .collect();
         for h in handles {
-            if let Ok(Some(info)) = h.join() {
+            if let Ok(info) = h.join() {
                 out.push(info);
             }
         }
@@ -162,13 +183,21 @@ pub fn all() -> Vec<SmartInfo> {
     out
 }
 
-/// Why `all()` came back empty.
-pub fn empty_reason() -> &'static str {
-    if disks().is_empty() {
-        "no SATA, SCSI or NVMe disks found"
-    } else {
-        "smartctl not installed — install smartmontools for SMART health"
+/// All drives as text. One plain sentence if none could be read.
+pub fn text(infos: &[SmartInfo]) -> String {
+    if infos.is_empty() {
+        return "no SATA, SCSI or NVMe drives found\n".into();
     }
+    if infos.iter().all(|i| i.status == "needs_root") {
+        return format!(
+            "Drive health not read: this needs root for all {} drives.\nRun: sudo nodewatch smart\n",
+            infos.len()
+        );
+    }
+    if infos.iter().all(|i| i.raw == NOT_INSTALLED) {
+        return format!("Drive health not read: {NOT_INSTALLED}.\n");
+    }
+    infos.iter().map(|i| i.line() + "\n").collect()
 }
 
 #[cfg(test)]

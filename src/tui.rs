@@ -1,9 +1,10 @@
 //! Interactive TUI: drive gauges + top dirs, refresh on a timer.
-//! Keys: q quit · r refresh · 1-4 select drive.
+//! Slow work runs on other threads, so keys always respond.
 
 use anyhow::Result;
+use clap::Parser;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -12,7 +13,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame, Terminal,
 };
 use std::collections::HashMap;
@@ -22,9 +23,12 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::commands::{self, Ctx};
 use crate::disk::{human, Stats};
-use crate::prune::Candidate;
-use crate::render::gauge_line;
+use crate::doctor::Severity;
+use crate::prune::{self, Candidate};
+use crate::render::{self, clean, gauge_header, gauge_line, Paint};
+use crate::scan::{self, Progress};
 use crate::system::ProcSampler;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -34,7 +38,13 @@ enum Tab {
     Procs,
 }
 
-type TopDirs = Vec<(String, u64)>; // (path, bytes)
+/// What the "top dirs" panel shows for one drive.
+#[derive(Debug, Clone, PartialEq)]
+struct TopDirs {
+    dirs: Vec<scan::Dir>,
+    /// Folders and files that could not be read.
+    unreadable: u64,
+}
 
 /// How long a finished walk stays current before the timer repeats it. A walk
 /// can take minutes and read a whole drive's metadata; `r` forces one.
@@ -54,11 +64,22 @@ impl DirScan {
         let cancel = Arc::new(AtomicBool::new(false));
         let (root, stop) = (mount.clone(), cancel.clone());
         std::thread::spawn(move || {
-            let _ = match crate::disk::top_dirs_cancellable(&root, 12, &stop) {
-                Ok(Some(d)) => tx.send(Ok(d.into_iter().map(|x| (x.path, x.bytes)).collect())),
-                Ok(None) => return, // cancelled, nobody is listening
-                Err(e) => tx.send(Err(format!("{e:#}"))),
+            let opts = scan::Options {
+                top: 30,
+                files: 0,
+                // Nobody asked for this scan, so it must not get in the way.
+                threads: 1,
+                ..Default::default()
             };
+            let result = scan::run(&root, &opts, &stop, &Progress::default());
+            // If it was cancelled, nobody is listening.
+            let _ = tx.send(match result {
+                Ok(r) => Ok(TopDirs {
+                    dirs: r.dirs,
+                    unreadable: r.unreadable.count,
+                }),
+                Err(e) => Err(format!("{e:#}")),
+            });
         });
         Self {
             mount,
@@ -75,6 +96,50 @@ impl Drop for DirScan {
     }
 }
 
+/// What a palette command came back with.
+enum Finished {
+    Text(String),
+    /// `prune --apply`: the list to confirm.
+    ToConfirm(Vec<Candidate>),
+}
+
+/// A palette command running in the background. Dropping it asks it to stop.
+struct Job {
+    title: String,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<Progress>,
+    rx: Receiver<Finished>,
+}
+
+impl Job {
+    fn start(
+        title: String,
+        work: impl FnOnce(&AtomicBool, &Progress) -> Finished + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
+        let (stop, count) = (cancel.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&stop, &count));
+        });
+        Self {
+            title,
+            started: Instant::now(),
+            cancel,
+            progress,
+            rx,
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The last finished walk of one mount.
 struct ScanResult {
     at: Instant,
@@ -83,20 +148,31 @@ struct ScanResult {
 
 struct App {
     stats: Vec<Stats>,
+    /// Drives that are mounted but could not be read.
+    unread: Vec<String>,
     selected: usize,
     interval: Duration,
     last: Instant,
-    message: String,
     scan: Option<DirScan>, // at most one walk at a time
     scanned: HashMap<String, ScanResult>,
     tab: Tab,
     sys: Option<crate::system::SystemInfo>,
     sampler: ProcSampler,
     procs: Option<Vec<crate::system::ProcStat>>, // None until measured
+    cpu_ticks: Option<(u64, u64)>,
+    cpu_now: Option<f64>,
     ios: Vec<crate::system::IoStat>,
     cmd_line: String,
     cmd_output: Vec<String>,
+    /// First line of cmd_output on screen.
+    scroll: usize,
+    /// Lines the output panel had room for when last drawn.
+    page: std::cell::Cell<usize>,
+    /// Lines of output after wrapping, when last drawn.
+    lines: std::cell::Cell<usize>,
     cmd_focus: bool,
+    job: Option<Job>,
+    quit: bool,
     /// Listed by `:prune --apply` and waiting for a typed "yes".
     pending_prune: Option<Vec<Candidate>>,
     /// Confirmed; deleted once the screen says so.
@@ -107,20 +183,27 @@ impl App {
     fn new(interval: u64) -> Self {
         Self {
             stats: Vec::new(),
+            unread: Vec::new(),
             selected: 0,
             interval: Duration::from_secs(interval.max(1)),
             last: Instant::now(),
-            message: String::new(),
             scan: None,
             scanned: HashMap::new(),
             tab: Tab::Disks,
             sys: None,
             sampler: ProcSampler::new(),
             procs: None,
+            cpu_ticks: None,
+            cpu_now: None,
             ios: Vec::new(),
             cmd_line: String::new(),
             cmd_output: Vec::new(),
+            scroll: 0,
+            page: std::cell::Cell::new(1),
+            lines: std::cell::Cell::new(0),
             cmd_focus: false,
+            job: None,
+            quit: false,
             pending_prune: None,
             deleting: None,
         }
@@ -128,14 +211,25 @@ impl App {
 
     /// Refresh the fast readings, and start a top-dirs walk if one is due.
     fn refresh(&mut self) {
-        self.stats = crate::disk::all_stats().unwrap_or_default();
+        let r = crate::disk::readings().unwrap_or_default();
+        self.unread = r.failed.into_iter().map(|(m, _)| m).collect();
+        self.stats = r.mounts;
+        self.stats.retain(|s| s.alias_of.is_none());
         if self.selected >= self.stats.len() {
             self.selected = 0;
         }
         self.last = Instant::now();
         self.sys = crate::system::SystemInfo::load_all().ok();
-        if let Some(procs) = self.sampler.sample(20) {
+        if let Some(procs) = self.sampler.sample(50) {
             self.procs = Some(procs);
+            let ticks = crate::system::cpu_ticks();
+            self.cpu_now = self
+                .cpu_ticks
+                .zip(ticks)
+                .and_then(|(was, now)| crate::system::cpu_pct_between(was, now));
+            self.cpu_ticks = ticks;
+        } else if self.cpu_ticks.is_none() {
+            self.cpu_ticks = crate::system::cpu_ticks();
         }
         self.ios = crate::system::disk_io();
         self.ensure_scan(false);
@@ -172,40 +266,116 @@ impl App {
     }
 
     fn run_command(&mut self, input: &str) {
-        let input = input.trim();
-        let (name, rest) = match input.split_once(char::is_whitespace) {
-            Some((n, r)) => (n, r.trim()),
-            None => (input, ""),
-        };
-        let args: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+        let input = input.trim().to_string();
         self.cmd_line.clear();
         self.cmd_focus = false;
-        match name {
-            "q" | "quit" => { /* handled by caller */ }
-            "clear" => {
-                self.cmd_output.clear();
+        match input.as_str() {
+            "" => return,
+            "q" | "quit" => {
+                self.quit = true;
+                return;
             }
-            "prune" if args.iter().any(|a| a == "--apply") => {
-                self.ask_prune(crate::prune::candidates());
-            }
-            _ => match crate::commands::run(name, &args) {
-                Ok(text) => {
-                    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-                    lines.insert(0, format!("$ {input}"));
-                    self.cmd_output = lines;
-                }
-                Err(e) => self.cmd_output = vec![format!("$ {input}"), format!("error: {e:#}")],
-            },
+            "clear" => return self.close_panel(),
+            "help" => return self.set_output(commands::HELP),
+            _ => {}
         }
+        let words = std::iter::once("nodewatch").chain(input.split_whitespace());
+        let cmd = match crate::cli::Cli::try_parse_from(words) {
+            Ok(cli) => match cli.cmd {
+                Some(cmd) => cmd,
+                None => crate::cli::Cmd::Report,
+            },
+            // Mistakes and --help both end up here, with the text to show.
+            Err(e) => return self.set_output(&format!("{e}\n:help lists the commands")),
+        };
+        self.set_output("");
+        self.job = Some(Job::start(input, move |cancel, progress| {
+            if let crate::cli::Cmd::Prune {
+                apply: true, ids, ..
+            } = &cmd
+            {
+                // --yes is ignored: this screen always asks.
+                let all = prune::candidates(cancel);
+                return match ids.is_empty() {
+                    true => Finished::ToConfirm(all),
+                    false => match prune::select(all, ids) {
+                        Ok(cands) => Finished::ToConfirm(cands),
+                        Err(id) => Finished::Text(format!(
+                            "nothing deleted: `{id}` is not on the list; see :prune"
+                        )),
+                    },
+                };
+            }
+            let ctx = Ctx {
+                paint: Paint(false),
+                json: false,
+                cancel,
+                progress,
+            };
+            Finished::Text(match commands::run(&cmd, &ctx) {
+                Ok(out) => match out.warning {
+                    Some(w) => format!("{}\nwarning: {w}", out.text),
+                    None => out.text,
+                },
+                Err(f) => {
+                    let hint = f.hint.map(|h| format!("\n{h}")).unwrap_or_default();
+                    format!("error: {}{hint}", f.message)
+                }
+            })
+        }));
+    }
+
+    fn poll_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        let finished = match job.rx.try_recv() {
+            Ok(f) => f,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Finished::Text("error: the command stopped unexpectedly".into())
+            }
+        };
+        self.job = None;
+        match finished {
+            Finished::Text(t) => self.set_output(&t),
+            Finished::ToConfirm(cands) => self.ask_prune(cands),
+        }
+    }
+
+    /// Esc and Ctrl-C while a command runs: a scan returns what it has so
+    /// far, anything else is abandoned.
+    fn stop_job(&mut self) {
+        let Some(job) = &self.job else { return };
+        let first = !job.cancel.swap(true, Ordering::Relaxed);
+        if !first || !job.title.starts_with("scan") {
+            self.job = None;
+            self.set_output("stopped");
+        }
+    }
+
+    fn panel_open(&self) -> bool {
+        !self.cmd_output.is_empty() || self.cmd_focus || self.job.is_some()
+    }
+
+    fn close_panel(&mut self) {
+        self.cmd_output.clear();
+        self.scroll = 0;
+    }
+
+    fn scroll_by(&mut self, lines: isize) {
+        let last = self.lines.get().saturating_sub(self.page.get());
+        self.scroll = self.scroll.saturating_add_signed(lines).min(last);
     }
 
     /// Show what would be deleted and wait for an answer.
     fn ask_prune(&mut self, cands: Vec<Candidate>) {
-        self.set_output(&crate::commands::prune_list_text(&cands));
-        if !cands.is_empty() {
-            self.pending_prune = Some(cands);
-            self.cmd_focus = true;
+        if cands.is_empty() {
+            return self.set_output("nothing to delete");
         }
+        self.set_output(&commands::prune_table(&cands));
+        self.pending_prune = Some(cands);
+        // Whatever was being typed was not an answer to this question.
+        self.cmd_line.clear();
+        self.cmd_focus = true;
     }
 
     /// Delete the listed candidates only if the answer is exactly "yes".
@@ -216,7 +386,7 @@ impl App {
             self.set_output(&format!("deleting {} items…", cands.len()));
             self.deleting = Some(cands);
         } else {
-            self.set_output("prune cancelled — nothing deleted");
+            self.set_output("cancelled — nothing deleted");
         }
     }
 
@@ -225,12 +395,21 @@ impl App {
         let Some(cands) = self.deleting.take() else {
             return false;
         };
-        self.set_output(&crate::commands::prune_apply_text(&cands));
+        let out = commands::prune_applied(&prune::apply_all(
+            &cands,
+            prune::Caller::Tui,
+            crate::stop::flag(),
+        ));
+        self.set_output(&match out.warning {
+            Some(w) => format!("{}warning: {w}", out.text),
+            None => out.text,
+        });
         true
     }
 
     fn set_output(&mut self, text: &str) {
-        self.cmd_output = text.lines().map(|l| l.to_string()).collect();
+        self.cmd_output = text.lines().map(clean).collect();
+        self.scroll = 0;
     }
 
     fn poll_scan(&mut self) {
@@ -247,27 +426,56 @@ impl App {
     }
 }
 
+/// Puts the terminal back however the TUI ends.
+struct Screen;
+
+impl Screen {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        let screen = Self; // from here on, dropping it restores
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        // Restore before a panic message is printed, or it is lost with the
+        // alternate screen.
+        let default = std::panic::take_hook();
+        let ui = std::thread::current().id();
+        std::panic::set_hook(Box::new(move |info| {
+            // Work on other threads may fail without ending the TUI.
+            if std::thread::current().id() == ui {
+                Self::leave();
+                default(info);
+            }
+        }));
+        Ok(screen)
+    }
+    fn leave() {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        Self::leave();
+    }
+}
+
 pub fn run(interval: u64) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut term = Terminal::new(backend)?;
+    crate::stop::on_terminate();
+    let _screen = Screen::enter()?;
+    let mut term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut app = App::new(interval);
     app.refresh();
-    let res = run_loop(&mut term, &mut app);
-    disable_raw_mode()?;
-    execute!(stdout, LeaveAlternateScreen)?;
-    res
+    run_loop(&mut term, &mut app)
 }
 
 fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
-    loop {
+    while !app.quit && !crate::stop::requested() {
         app.poll_scan();
+        app.poll_job();
         term.draw(|f| draw(f, app))?;
         if app.run_delete() {
             // Keys pressed meanwhile were not meant for the normal screen,
-            // where Esc quits.
+            // where they do something else.
             while event::poll(Duration::ZERO)? {
                 event::read()?;
             }
@@ -276,90 +484,8 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
         }
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(k) = event::read()? {
-                if k.kind == KeyEventKind::Release {
-                    continue;
-                }
-                if app.cmd_focus {
-                    match k.code {
-                        KeyCode::Esc => {
-                            if let Some(cands) = app.pending_prune.take() {
-                                app.answer_prune(cands, "");
-                            }
-                            app.cmd_focus = false;
-                            app.cmd_line.clear();
-                        }
-                        KeyCode::Enter => {
-                            let input = app.cmd_line.clone();
-                            if let Some(cands) = app.pending_prune.take() {
-                                app.answer_prune(cands, &input);
-                                continue;
-                            }
-                            // ':' was consumed to enter command mode, so the
-                            // line itself never contains the leading colon.
-                            if input.trim() == "q" || input.trim() == "quit" {
-                                return Ok(());
-                            }
-                            app.run_command(&input);
-                        }
-                        KeyCode::Backspace => {
-                            app.cmd_line.pop();
-                        }
-                        KeyCode::Char(c) => {
-                            app.cmd_line.push(c);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                match k.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                    KeyCode::Char(':') => {
-                        app.cmd_focus = true;
-                        app.cmd_line.clear();
-                    }
-                    KeyCode::Char('r') => {
-                        app.refresh();
-                        app.ensure_scan(true);
-                        app.message = "refreshed".into();
-                    }
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if !app.stats.is_empty() {
-                            app.selected = (app.selected + 1) % app.stats.len();
-                            app.refresh();
-                        }
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        if !app.stats.is_empty() {
-                            app.selected = app.selected.saturating_sub(1);
-                            app.refresh();
-                        }
-                    }
-                    KeyCode::Char('1') => {
-                        app.tab = Tab::Disks;
-                        app.refresh();
-                    }
-                    KeyCode::Char('2') => {
-                        app.tab = Tab::System;
-                        app.refresh();
-                    }
-                    KeyCode::Char('3') => {
-                        app.tab = Tab::Procs;
-                        app.refresh();
-                    }
-                    KeyCode::Char('4') => {
-                        if !app.stats.is_empty() {
-                            app.selected = (app.selected + 1) % app.stats.len();
-                            app.refresh();
-                        }
-                    }
-                    KeyCode::Char(c @ '5'..='9') => {
-                        let i = (c as usize) - ('1' as usize);
-                        if i < app.stats.len() {
-                            app.selected = i;
-                            app.refresh();
-                        }
-                    }
-                    _ => {}
+                if k.kind != KeyEventKind::Release {
+                    app.key(k);
                 }
             }
         }
@@ -367,149 +493,297 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
             app.refresh();
         }
     }
+    Ok(())
 }
 
-fn draw(f: &mut Frame, app: &App) {
-    let area = f.area();
-    let show_output = !app.cmd_output.is_empty() || app.cmd_focus;
-    let constraints: Vec<Constraint> = if app.pending_prune.is_some() {
-        // Give the list being confirmed as much room as possible.
-        vec![
-            Constraint::Length(1),
-            Constraint::Percentage(20),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ]
-    } else if show_output {
-        vec![
-            Constraint::Length(1),
-            Constraint::Percentage(35),
-            Constraint::Percentage(35),
-            Constraint::Length(1),
-        ]
-    } else {
-        vec![
-            Constraint::Length(1),
-            Constraint::Percentage(60),
-            Constraint::Percentage(35),
-            Constraint::Length(1),
-        ]
-    };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints(constraints)
-        .split(area);
-
-    let tab_name = match app.tab {
-        Tab::Disks => "1 Disks",
-        Tab::System => "2 System",
-        Tab::Procs => "3 Processes",
-    };
-    f.render_widget(
-        Paragraph::new(format!(
-            "nodewatch · {tab_name}   (1 disks · 2 system · 3 procs)"
-        ))
-        .style(
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .fg(Color::Cyan),
-        ),
-        chunks[0],
-    );
-
-    if show_output {
-        match app.tab {
-            Tab::Disks => draw_disks(f, app, chunks[1], None),
-            Tab::System => draw_system(f, app, chunks[1]),
-            Tab::Procs => draw_procs(f, app, chunks[1], chunks[1]),
-        }
-        let items: Vec<ListItem> = app
-            .cmd_output
-            .iter()
-            .map(|l| ListItem::new(l.clone()))
-            .collect();
-        let hidden = items
-            .len()
-            .saturating_sub(chunks[2].height.saturating_sub(2) as usize);
-        let title = match (&app.pending_prune, hidden) {
-            (None, _) => " output ".to_string(),
-            (Some(_), 0) => " delete these? ".to_string(),
-            (Some(_), n) => {
-                format!(" delete these? ({n} more not shown — `nodewatch prune` lists all) ")
+impl App {
+    fn key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            // Stops what is going on, and quits if nothing is.
+            if self.cmd_focus {
+                self.cancel_prompt();
+            } else if self.job.is_some() {
+                self.stop_job();
+            } else {
+                self.quit = true;
             }
-        };
-        f.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
-            chunks[2],
-        );
-    } else {
-        match app.tab {
-            Tab::Disks => draw_disks(f, app, chunks[1], Some(chunks[2])),
-            Tab::System => draw_system(f, app, chunks[1]),
-            Tab::Procs => draw_procs(f, app, chunks[1], chunks[2]),
+            return;
+        }
+        if self.cmd_focus {
+            match k.code {
+                KeyCode::Esc => self.cancel_prompt(),
+                KeyCode::Enter => {
+                    let input = self.cmd_line.clone();
+                    match self.pending_prune.take() {
+                        Some(cands) => self.answer_prune(cands, &input),
+                        None => self.run_command(&input),
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.cmd_line.pop();
+                }
+                KeyCode::PageUp => self.scroll_by(-(self.page.get() as isize)),
+                KeyCode::PageDown => self.scroll_by(self.page.get() as isize),
+                KeyCode::Char(c) if !ctrl => self.cmd_line.push(c),
+                _ => {}
+            }
+            return;
+        }
+        match k.code {
+            KeyCode::PageUp => self.scroll_by(-(self.page.get() as isize)),
+            KeyCode::PageDown => self.scroll_by(self.page.get() as isize),
+            KeyCode::Down if self.panel_open() => self.scroll_by(1),
+            KeyCode::Up if self.panel_open() => self.scroll_by(-1),
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc if self.job.is_some() => self.stop_job(),
+            KeyCode::Esc if self.panel_open() => self.close_panel(),
+            KeyCode::Esc => self.quit = true,
+            KeyCode::Char(':') if self.job.is_none() => {
+                self.cmd_focus = true;
+                self.cmd_line.clear();
+            }
+            KeyCode::Char('r') => {
+                self.refresh();
+                self.ensure_scan(true);
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.select(1),
+            KeyCode::Char('k') | KeyCode::Up => self.select(-1),
+            KeyCode::Char('1') => self.show(Tab::Disks),
+            KeyCode::Char('2') => self.show(Tab::System),
+            KeyCode::Char('3') => self.show(Tab::Procs),
+            _ => {}
         }
     }
 
-    let footer = if app.deleting.is_some() {
-        "deleting… this can take minutes and cannot be cancelled".to_string()
+    fn cancel_prompt(&mut self) {
+        match self.pending_prune.take() {
+            Some(cands) => self.answer_prune(cands, ""),
+            None => {
+                self.cmd_focus = false;
+                self.cmd_line.clear();
+            }
+        }
+    }
+
+    fn select(&mut self, step: isize) {
+        let last = self.stats.len().saturating_sub(1);
+        self.selected = self.selected.saturating_add_signed(step).min(last);
+        self.refresh();
+    }
+
+    fn show(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.refresh();
+    }
+}
+
+fn draw(f: &mut Frame, app: &App) {
+    let show_output = app.panel_open();
+    // Room for every drive, a header and the border.
+    let drives = (app.stats.len() as u16 + 3).min(f.area().height / 2);
+    let top = match (app.tab, show_output) {
+        // Give a list being confirmed as much room as possible.
+        _ if app.pending_prune.is_some() => Constraint::Length(4),
+        (Tab::Disks, _) => Constraint::Length(drives),
+        (_, true) => Constraint::Percentage(30),
+        (_, false) => Constraint::Min(3),
+    };
+    let bottom = match (app.tab, show_output) {
+        (_, true) | (Tab::Disks, _) => Constraint::Min(3),
+        _ => Constraint::Length(0),
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), top, bottom, Constraint::Length(1)])
+        .split(f.area());
+
+    draw_tabs(f, app, chunks[0]);
+    match app.tab {
+        Tab::Disks => draw_disks(f, app, chunks[1], (!show_output).then_some(chunks[2])),
+        Tab::System => draw_system(f, app, chunks[1]),
+        Tab::Procs => draw_procs(f, app, chunks[1]),
+    }
+    if show_output {
+        draw_output(f, app, chunks[2]);
+    }
+    let dim = Style::default().fg(Color::DarkGray);
+    let footer = Paragraph::new(footer(app));
+    let asking = app.pending_prune.is_some() || app.deleting.is_some();
+    f.render_widget(
+        footer.style(if asking {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if app.cmd_focus {
+            Style::default()
+        } else {
+            dim
+        }),
+        chunks[3],
+    );
+}
+
+fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![Span::styled(
+        "nodewatch  ",
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    for (tab, name) in [
+        (Tab::Disks, " 1 Drives "),
+        (Tab::System, " 2 System "),
+        (Tab::Procs, " 3 Processes "),
+    ] {
+        let style = if tab == app.tab {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(name, style));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn footer(app: &App) -> String {
+    if app.deleting.is_some() {
+        "deleting… this can take minutes and cannot be cancelled".into()
     } else if app.pending_prune.is_some() {
         format!(
             "type yes + Enter to DELETE, Esc to cancel: {}",
             app.cmd_line
         )
     } else if app.cmd_focus {
-        format!(":{}", app.cmd_line)
+        format!(":{}▏", app.cmd_line)
+    } else if app.job.is_some() {
+        "Esc stop · q quit".into()
+    } else if app.panel_open() {
+        "PgUp/PgDn scroll · Esc close · : command · q quit".into()
     } else {
-        format!(
-            ": command · q quit · r refresh · j/k select · {interval}s auto-refresh",
-            interval = app.interval.as_secs()
-        )
+        ": command (:help lists them) · j/k select · r refresh · q quit".into()
+    }
+}
+
+fn draw_output(f: &mut Frame, app: &App, area: Rect) {
+    let page = area.height.saturating_sub(2) as usize;
+    app.page.set(page.max(1));
+    let width = area.width.saturating_sub(2) as usize;
+    let wrapped: Vec<String> = app
+        .cmd_output
+        .iter()
+        .flat_map(|l| render::wrap(l, width))
+        .collect();
+    let total = wrapped.len();
+    app.lines.set(total);
+    // The window may have grown since the last scroll.
+    let first = app.scroll.min(total.saturating_sub(page));
+    let last = (first + page).min(total);
+    let range = if total > page {
+        format!("{}-{last} of {total}", first + 1)
+    } else {
+        String::new()
+    };
+    let (title, lines) = if let Some(job) = &app.job {
+        let secs = job.started.elapsed().as_secs();
+        let files = job.progress.entries.load(Ordering::Relaxed);
+        let mut status = format!("running, {secs}s");
+        if files > 0 {
+            let bytes = human(job.progress.bytes.load(Ordering::Relaxed));
+            status += &format!(": {files} files, {bytes} so far");
+        }
+        (format!(" {} ", job.title), vec![Line::from(status)])
+    } else {
+        let title = match &app.pending_prune {
+            Some(_) if total > page => format!(" delete these? {range}, PgDn for more "),
+            Some(_) => " delete these? ".into(),
+            None => format!(" output {range} "),
+        };
+        let lines = wrapped
+            .into_iter()
+            .skip(first)
+            .take(page)
+            .map(|l| {
+                // The severity words `doctor` and `report` start lines with.
+                let color = match l.split_whitespace().next() {
+                    Some("CRIT") => Some(Severity::Crit),
+                    Some("WARN") => Some(Severity::Warn),
+                    _ => None,
+                };
+                Line::styled(l, color.map_or(Style::default(), severity_style))
+            })
+            .collect();
+        (title, lines)
     };
     f.render_widget(
-        Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)),
-        chunks[3],
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
+        area,
     );
 }
 
+fn severity_style(s: Severity) -> Style {
+    match s {
+        Severity::Crit => Style::default().fg(Color::Red),
+        Severity::Warn => Style::default().fg(Color::Yellow),
+        _ => Style::default(),
+    }
+}
+
 fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect>) {
-    // Drive gauges
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, st) in app.stats.iter().enumerate() {
-        let sel = i == app.selected;
-        let style = if sel {
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .fg(Color::Cyan)
-        } else {
-            Style::default()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(if sel { "▶ " } else { "  " }, style),
-            Span::styled(gauge_line(st), style),
-        ]));
+    let mut lines = vec![Line::styled(
+        format!("  {}", gauge_header()),
+        Style::default().fg(Color::DarkGray),
+    )];
+    // Keep the selected drive in view if they do not all fit.
+    let rows = (top_area.height.saturating_sub(3) as usize).max(1);
+    let first = (app.selected + 1).saturating_sub(rows);
+    for (i, st) in app.stats.iter().enumerate().skip(first).take(rows) {
+        let mut style = severity_style(render::fullness(st));
+        if i == app.selected {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        let mark = if i == app.selected { "▶ " } else { "  " };
+        lines.push(Line::styled(
+            format!("{mark}{}", clean(&gauge_line(st))),
+            style,
+        ));
     }
     f.render_widget(
         Paragraph::new(lines).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" drives (j/k select) "),
+                .title(" drives ")
+                .title_bottom(match app.unread.as_slice() {
+                    [] => String::new(),
+                    u => format!(" could not be read: {} ", clean(&u.join(", "))),
+                }),
         ),
         top_area,
     );
+    let Some(bottom_area) = bottom_area else {
+        return;
+    };
 
-    // Top dirs for selected drive
+    // Biggest folders of the selected drive.
     let mount = app.selected_mount();
     let result = mount.and_then(|m| app.scanned.get(m));
     let scan = app
         .scan
         .as_ref()
         .filter(|s| Some(s.mount.as_str()) == mount);
+    let mut note = String::new();
     let items: Vec<ListItem> = match result.map(|r| &r.dirs) {
-        Some(Ok(dirs)) => dirs
-            .iter()
-            .map(|(p, b)| ListItem::new(format!("{:>10}  {p}", human(*b))))
-            .collect(),
-        Some(Err(e)) => vec![ListItem::new(format!("scan failed: {e}"))],
+        Some(Ok(top)) => {
+            if top.unreadable > 0 {
+                note = " > at least; some folders need sudo ".into();
+            }
+            top.dirs
+                .iter()
+                .map(|d| {
+                    let more = if d.complete { ' ' } else { '>' };
+                    ListItem::new(format!("{more}{:>10}  {}", human(d.bytes), clean(&d.path)))
+                })
+                .collect()
+        }
+        Some(Err(e)) => vec![ListItem::new(format!("scan failed: {}", clean(e)))],
         None => Vec::new(),
     };
     let status = match (scan, result) {
@@ -517,113 +791,49 @@ fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect
         (None, Some(r)) => format!("(scanned {}s ago) ", r.at.elapsed().as_secs()),
         (None, None) => String::new(),
     };
-    let title = format!(" top dirs — {} {status}", mount.unwrap_or("no drive"));
-    if let Some(bottom_area) = bottom_area {
-        f.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
-            bottom_area,
-        );
-    }
+    let title = format!(
+        " biggest folders on {} {status}",
+        clean(mount.unwrap_or("no drive"))
+    );
+    f.render_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .title_bottom(note),
+        ),
+        bottom_area,
+    );
 }
 
 fn draw_system(f: &mut Frame, app: &App, area: Rect) {
-    let Some(sys) = &app.sys else {
-        f.render_widget(
-            Paragraph::new("collecting…").block(Block::default().borders(Borders::ALL)),
-            area,
-        );
-        return;
+    let text = match &app.sys {
+        Some(sys) => commands::sys_text(sys, app.cpu_now, &app.ios),
+        None => "this machine's details could not be read".into(),
     };
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(format!(
-        "{}  ·  {}  ·  kernel {}  ·  up {}",
-        sys.hostname,
-        sys.os,
-        sys.kernel,
-        crate::system::fmt_uptime(sys.uptime_secs)
-    )));
-    lines.push(Line::from(format!(
-        "load {:>5.2} {:>5.2} {:>5.2}",
-        sys.load[0], sys.load[1], sys.load[2]
-    )));
-    lines.push(Line::from(format!(
-        "CPU {}  {} cores / {} threads  (max {:.0} MHz, since-boot usage {:.0}%)",
-        sys.cpu.model, sys.cpu.cores, sys.cpu.threads, sys.cpu.max_mhz, sys.cpu.usage_pct
-    )));
-    for (zone, t) in &sys.temps {
-        lines.push(Line::from(format!("temp {zone}: {t:.0}°C")));
-    }
-    lines.push(Line::from(format!(
-        "RAM  {} used / {} total  (free {}, avail {}, cache {})",
-        crate::disk::human(sys.mem.used),
-        crate::disk::human(sys.mem.total),
-        crate::disk::human(sys.mem.free),
-        crate::disk::human(sys.mem.available),
-        crate::disk::human(sys.mem.cached)
-    )));
-    if sys.swap.total > 0 {
-        lines.push(Line::from(format!(
-            "SWAP {} used / {} total",
-            crate::disk::human(sys.swap.used),
-            crate::disk::human(sys.swap.total)
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from("devices:"));
-    for d in &sys.devices {
-        lines.push(Line::from(format!(
-            "  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}",
-            d.name,
-            crate::disk::human(d.size_bytes),
-            d.transport,
-            d.model,
-            d.serial,
-            d.wear_label(),
-            d.temp_label()
-        )));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from("disk IO (since boot):"));
-    for io in &app.ios {
-        lines.push(Line::from(format!(
-            "  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)",
-            io.device,
-            crate::disk::human(io.read_bytes),
-            crate::disk::human(io.write_bytes),
-            io.reads,
-            io.writes
-        )));
-    }
     f.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" system ")),
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(" system ")),
         area,
     );
 }
 
-fn draw_procs(f: &mut Frame, app: &App, top_area: Rect, _bottom: Rect) {
+fn draw_procs(f: &mut Frame, app: &App, area: Rect) {
     let title = match app.procs {
-        Some(_) => " top processes (CPU now, 100% = one core) ",
-        None => " top processes (measuring…) ",
+        Some(_) => " busiest processes (100% CPU = one core) ",
+        None => " busiest processes (measuring…) ",
     };
-    let items: Vec<ListItem> = app
-        .procs
-        .iter()
-        .flatten()
-        .map(|p| {
-            ListItem::new(format!(
-                "{:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
-                p.pid,
-                p.cpu_pct,
-                p.mem_pct,
-                crate::disk::human(p.rss_kb * 1024),
-                p.name,
-                p.state
-            ))
-        })
-        .collect();
+    let header = ListItem::new(commands::proc_header()).style(Style::default().fg(Color::DarkGray));
+    let items = std::iter::once(header).chain(
+        app.procs
+            .iter()
+            .flatten()
+            .map(|p| ListItem::new(commands::proc_line(p))),
+    );
     f.render_widget(
         List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
-        top_area,
+        area,
     );
 }
 
@@ -649,6 +859,7 @@ mod tests {
                 avail: 90,
                 inodes: 0,
                 inodes_used: 0,
+                alias_of: None,
             })
             .collect();
         app
@@ -677,11 +888,19 @@ mod tests {
             app.poll_scan();
         }
         assert!(!cancel.load(Ordering::Relaxed), "walk was restarted");
-        tx.send(Ok(vec![("/nodewatch-test-a/d".into(), 7)]))
-            .expect("result was thrown away");
+        let found = TopDirs {
+            dirs: vec![scan::Dir {
+                path: "/nodewatch-test-a/d".into(),
+                bytes: 7,
+                entries: 1,
+                complete: true,
+            }],
+            unreadable: 0,
+        };
+        tx.send(Ok(found.clone())).expect("result was thrown away");
         app.poll_scan();
         let shown = &app.scanned["/nodewatch-test-a"].dirs;
-        assert_eq!(shown, &Ok(vec![("/nodewatch-test-a/d".into(), 7)]));
+        assert_eq!(shown, &Ok(found));
         // Fresh result: the timer must not start another walk.
         app.ensure_scan(false);
         assert!(app.scan.is_none());
@@ -707,6 +926,114 @@ mod tests {
         assert!(app.scan.is_none());
     }
 
+    fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    fn type_line(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+        press(app, KeyCode::Enter);
+    }
+    fn ctrl_c(app: &mut App) {
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    }
+    fn finish_job(app: &mut App) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while app.job.is_some() {
+            assert!(Instant::now() < end, "command never finished");
+            app.poll_job();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn commands_run_in_the_background_and_can_be_stopped() {
+        let mut app = App::new(3);
+        app.tab = Tab::Procs;
+        app.job = Some(Job::start("slow".into(), |cancel, _| {
+            while !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Finished::Text("late".into())
+        }));
+        let cancel = app.job.as_ref().unwrap().cancel.clone();
+        app.poll_job();
+        assert!(app.job.is_some() && app.panel_open());
+        ctrl_c(&mut app);
+        assert!(cancel.load(Ordering::Relaxed) && app.job.is_none());
+        assert!(!app.quit, "the first Ctrl-C only stops the command");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.panel_open() && !app.quit, "Esc closes the panel first");
+        ctrl_c(&mut app);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn palette_uses_the_same_commands_as_the_shell() {
+        let mut app = App::new(3);
+        app.tab = Tab::Procs;
+        for (line, want) in [
+            ("history --since soon", "not a period"),
+            ("scan /nope-x", "/nope-x"),
+            ("nope", "unrecognized subcommand"),
+            ("watch", "only works from a shell"),
+            ("prune --apply --id /etc", "nothing deleted"),
+            ("help", ":doctor"),
+        ] {
+            press(&mut app, KeyCode::Char(':'));
+            type_line(&mut app, line);
+            finish_job(&mut app);
+            let out = app.cmd_output.join("\n");
+            assert!(out.contains(want), "{line}: {out}");
+            assert!(app.pending_prune.is_none());
+        }
+        press(&mut app, KeyCode::Char(':'));
+        type_line(&mut app, "q");
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn output_scrolls_within_bounds() {
+        let mut app = App::new(3);
+        app.set_output(&"x\n".repeat(25));
+        app.page.set(10);
+        app.lines.set(25);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.scroll, 10);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.scroll, 15, "stops at the last page");
+        for _ in 0..3 {
+            press(&mut app, KeyCode::PageUp);
+        }
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn draws_at_any_size() {
+        use ratatui::backend::TestBackend;
+        let mut app = app_with_drives(&["/", "/mnt/a", "/mnt/b"]);
+        app.sys = crate::system::SystemInfo::load_all().ok();
+        for (w, h) in [(80, 24), (120, 40), (20, 5), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for tab in [Tab::Disks, Tab::System, Tab::Procs] {
+                app.tab = tab;
+                for text in ["", "one\ntwo"] {
+                    app.set_output(text);
+                    term.draw(|f| draw(f, &app)).unwrap();
+                }
+            }
+            if (w, h) == (80, 24) {
+                app.tab = Tab::Disks;
+                app.set_output("");
+                term.draw(|f| draw(f, &app)).unwrap();
+                let screen = term.backend().to_string();
+                assert!(screen.contains("INODES"), "cut off at 80 columns");
+                assert!(screen.contains("/mnt/b"));
+            }
+        }
+    }
+
     #[test]
     fn prune_deletes_only_after_yes() {
         let dir = std::env::temp_dir().join(format!("nodewatch-prune-{}", std::process::id()));
@@ -715,14 +1042,17 @@ mod tests {
             action: Action::StaleTmp {
                 max_age: Duration::ZERO,
             },
-            path: dir.to_string_lossy().into_owned(),
-            bytes: 0,
-            desc: "test".into(),
+            id: "tmp:test".into(),
+            path: Some(dir.to_string_lossy().into_owned()),
+            mountpoint: None,
+            bytes: Some(0),
+            description: "test".into(),
+            consequence: String::new(),
         }];
         let mut app = App::new(3);
         for answer in ["", "y", "no", "YES please"] {
             app.ask_prune(cands.clone());
-            assert!(app.cmd_focus && app.cmd_output.iter().any(|l| l.contains("stale-tmp")));
+            assert!(app.cmd_focus && app.cmd_output.iter().any(|l| l.contains("tmp:test")));
             let pending = app.pending_prune.take().expect("must wait for an answer");
             app.answer_prune(pending, answer);
             assert!(!app.run_delete());
