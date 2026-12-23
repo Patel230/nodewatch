@@ -85,15 +85,24 @@ fn is_secret(name: &str) -> bool {
             .any(|w| w[1] == "key" && ["api", "access", "private", "auth"].contains(&&*w[0]))
 }
 
-/// `user:password`. A uid:gid pair (`1000:1000`, both plain integers
-/// with no other characters) is not a password and stays readable.
+/// `user:password`. After `-u`/`--user` a digit pair is a password
+/// (`curl -u 123:456`), not a uid:gid, so mask it too.
 fn mask_login(s: &str) -> Option<String> {
     let (user, pass) = s.split_once(':')?;
-    let ids = !user.is_empty()
-        && !pass.is_empty()
-        && user.chars().all(|c| c.is_ascii_digit())
-        && pass.chars().all(|c| c.is_ascii_digit());
-    (!pass.is_empty() && !ids).then(|| format!("{user}:{MASK}"))
+    (!pass.is_empty()).then(|| format!("{user}:{MASK}"))
+}
+
+/// Attached `-uVALUE` form. A uid:gid (`-u 1000:1000`) stays readable
+/// only when the whole value is digits on both sides and the program
+/// is not a credential consumer — `docker run` is the common case.
+fn mask_attached_login(prog: Option<&str>, value: &str) -> Option<String> {
+    let (user, pass) = value.split_once(':')?;
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let is_uid_gid = digits(user) && digits(pass);
+    if is_uid_gid && matches!(prog, Some(p) if p.ends_with("docker")) {
+        return None;
+    }
+    (!pass.is_empty()).then(|| format!("{user}:{MASK}"))
 }
 
 pub fn redact(args: &[String]) -> String {
@@ -107,6 +116,7 @@ pub fn redact(args: &[String]) -> String {
     let sshpass = args
         .iter()
         .any(|a| a.ends_with("sshpass") && !a.contains('='));
+    let prog = args.first().map(|s| s.as_str());
     let mut next = Next::Show;
     let mut out: Vec<String> = Vec::new();
     for a in args {
@@ -125,10 +135,10 @@ pub fn redact(args: &[String]) -> String {
                 continue;
             }
             Next::Login => {
-                if let Some(m) = mask_login(a) {
-                    out.push(m);
-                    continue;
-                }
+                // `sudo -u me` is a username, `docker -u 1000:1000` is a
+                // uid:gid; only credential consumers get masked.
+                out.push(mask_attached_login(prog, a).unwrap_or_else(|| a.clone()));
+                continue;
             }
             _ => {}
         }
@@ -150,7 +160,9 @@ pub fn redact(args: &[String]) -> String {
                 a.clone()
             }
             None if name.starts_with("-u") && !name.contains("://") => {
-                mask_login(a).unwrap_or_else(|| a.clone())
+                mask_attached_login(prog, &a[2..])
+                    .map(|m| format!("-u{m}"))
+                    .unwrap_or_else(|| a.clone())
             }
             None if named && name.starts_with('-') && is_secret(name)
                 || sshpass && name == "-p" =>
@@ -376,7 +388,9 @@ mod tests {
             &["sshpass", "-p", "HIDE", "ssh"],
             &["sshpass", "-pHIDE", "ssh"],
             &["curl", "-u", "me:HIDE"],
+            &["curl", "-u", "123:456"],
             &["curl", "-ume:HIDE"],
+            &["curl", "-u123:456"],
             &["curl", "--user=me:HIDE"],
             &["curl", "-H", "Authorization: Bearer HIDE"],
             &["curl", "-H", "Authorization:Bearer HIDE"],

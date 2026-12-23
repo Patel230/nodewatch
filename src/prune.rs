@@ -398,14 +398,60 @@ fn apply(c: &Candidate, cancel: &AtomicBool) -> Result<Option<String>> {
             {
                 bail!("skipped: it changed while checking");
             }
-            if !fs::symlink_metadata(p)?.is_dir() {
-                fs::remove_file(p)?;
-            } else if let Err(e) = fs::remove_dir_all(p) {
-                let left = walkdir::WalkDir::new(p).into_iter().flatten().count() as u64;
-                return Err(match left < tree.entries {
-                    true => anyhow::Error::from(e).context(Partly),
-                    false => e.into(),
-                });
+            // Delete through a directory fd opened without following
+            // symlinks: the path may be swapped after the checks above,
+            // but the fd still names the inspected inode, so only that
+            // tree can be removed. (Still not airtight against a process
+            // writing into the tree between in_use and removal.)
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                use std::os::unix::io::{AsRawFd, FromRawFd};
+                let path_cstr = std::ffi::CString::new(p.as_os_str().as_bytes())
+                    .map_err(|_| anyhow::anyhow!("path contains a NUL byte"))?;
+                let fd = unsafe {
+                    libc::open(
+                        path_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    bail!("skipped: cannot anchor it for deletion");
+                }
+                let dir = unsafe { fs::File::from_raw_fd(fd) };
+                let dir_id = fs::File::metadata(&dir)
+                    .ok()
+                    .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)));
+                if dir_id != tree.root_id {
+                    bail!("skipped: it changed while checking");
+                }
+                let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+                let is_dir = dir.metadata().is_ok_and(|m| m.is_dir());
+                let result: Result<()> = if !is_dir {
+                    fs::remove_file(&root).map(|_| ()).map_err(Into::into)
+                } else {
+                    remove_tree_fd(&root, &tree)
+                };
+                if let Err(e) = result {
+                    let left = walkdir::WalkDir::new(p).into_iter().flatten().count() as u64;
+                    return Err(if left < tree.entries {
+                        e.context(Partly)
+                    } else {
+                        e
+                    });
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if !fs::symlink_metadata(p)?.is_dir() {
+                    fs::remove_file(p)?;
+                } else if let Err(e) = fs::remove_dir_all(p) {
+                    let left = walkdir::WalkDir::new(p).into_iter().flatten().count() as u64;
+                    return Err(match left < tree.entries {
+                        true => anyhow::Error::from(e).context(Partly),
+                        false => e.into(),
+                    });
+                }
             }
             Ok((unseen > 0)
                 .then(|| format!("{unseen} of your processes could not be checked for using it")))
@@ -427,6 +473,75 @@ fn apply(c: &Candidate, cancel: &AtomicBool) -> Result<Option<String>> {
             run_tool("docker", &["builder", "prune", "-f"], cancel)
         }
     }
+}
+
+/// Remove the tree under `root`, a `/proc/self/fd/<fd>` alias of the
+/// anchored directory. Bottom-up: entries first, then each directory.
+/// Entries are checked against the inspected set by identity; anything
+/// new is left and reported. The root itself is removed through its
+/// parent fd (opened from the parent path, which was canonicalised at
+/// listing time), so a swapped path cannot redirect the unlink.
+#[cfg(target_os = "linux")]
+fn remove_tree_fd(root: &str, tree: &Tree) -> Result<()> {
+    use std::os::unix::io::FromRawFd;
+    let mut dirs = vec![root.to_string()];
+    let mut i = 0;
+    while i < dirs.len() {
+        let d = dirs[i].clone();
+        for entry in fs::read_dir(&d)? {
+            let entry = entry?;
+            let path = entry.path();
+            let md = fs::symlink_metadata(&path)?;
+            let id = file_id(&md).map(|(dev, ino, _)| (dev, ino));
+            if id.is_none_or(|id| !tree.ids.contains(&id)) {
+                bail!("it gained new entries while deleting");
+            }
+            if md.is_dir() {
+                dirs.push(path.to_string_lossy().into_owned());
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        i += 1;
+    }
+    // Bottom-up: deepest directories first. The root (dirs[0]) is left
+    // for the parent-fd unlink below.
+    for d in dirs.iter().skip(1).rev() {
+        fs::remove_dir(d)?;
+    }
+    // Unlink the anchored root by its name within its parent, via a
+    // fresh parent fd: `root` is /proc/self/fd/N, whose parent is the
+    // fd's parent directory, and the name is the last component of
+    // the original path — recovered from the fd's own link target.
+    let target = fs::read_link(format!(
+        "/proc/self/fd/{}",
+        root.rsplit('/').next().unwrap()
+    ))
+    .map_err(|e| anyhow::anyhow!("resolving the anchored directory: {e}"))?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("anchored directory has no name"))?
+        .to_string_lossy()
+        .into_owned();
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("anchored directory has no parent"))?;
+    use std::os::unix::ffi::OsStrExt;
+    let parent_cstr = std::ffi::CString::new(parent.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("parent path contains a NUL byte"))?;
+    let pfd = unsafe {
+        libc::open(
+            parent_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if pfd < 0 {
+        bail!("cannot anchor the parent for deletion");
+    }
+    let _parent = unsafe { fs::File::from_raw_fd(pfd) };
+    let via_parent = format!("/proc/self/fd/{pfd}/{name}");
+    fs::remove_dir(&via_parent).or_else(|_| fs::remove_file(&via_parent))?;
+    Ok(())
 }
 
 /// Run a cleanup tool by absolute path, with a sanitized environment and
@@ -820,6 +935,38 @@ mod tests {
         assert!(!t.0.exists());
         assert!(t.delete(Duration::ZERO).is_some(), "already gone");
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_swapped_path_is_not_deleted() {
+        // Anchor the inspected tree by fd, then swap the path: the
+        // anchored deletion must remove only the inspected inode.
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let t = Tmp::new("swap");
+        let tree = inspect(&t.0).unwrap();
+        let cstr = std::ffi::CString::new(t.0.as_os_str().as_bytes()).unwrap();
+        let fd = unsafe {
+            libc::open(
+                cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0);
+        let dir = unsafe { fs::File::from_raw_fd(fd) };
+        let root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let moved = t.0.with_extension("moved");
+        fs::rename(&t.0, &moved).unwrap();
+        fs::create_dir_all(t.0.join("data")).unwrap();
+        fs::write(t.0.join("data/precious"), b"keep me").unwrap();
+        remove_tree_fd(&root, &tree).unwrap();
+        assert!(!moved.exists(), "the anchored tree is gone");
+        assert!(
+            t.0.join("data/precious").exists(),
+            "the swapped-in tree must survive"
+        );
+        let _ = fs::remove_dir_all(&t.0);
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn anything_in_use_is_kept() {
