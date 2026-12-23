@@ -1,0 +1,75 @@
+---
+name: nodewatch
+description: Check this machine's health with the nodewatch command. Use it when a disk is full or filling, the machine is slow or hot, you need to know what uses space or who is writing to a drive, or you want to free space safely.
+---
+
+# Using nodewatch
+
+Add `--json` to any command for machine-readable output. Start here:
+
+```sh
+nodewatch report --json
+```
+
+`overall` is `ok`, `warn` or `crit`. `problems` is sorted, most urgent first,
+and each problem has `next`: commands that look into it. None of them change
+anything.
+
+| Question | Command |
+|---|---|
+| What is wrong? | `nodewatch report --json` |
+| What is using space? | `nodewatch scan /path --json --timeout 60` |
+| What is using up inodes? | `nodewatch scan /path --by files --json` |
+| Who is writing? | `nodewatch writers /path --json` |
+| Did it grow? | `nodewatch history --since 24h --json` |
+| What is slow? | `nodewatch sys --json` and `nodewatch io --json` |
+| Are the drives healthy? | `sudo nodewatch smart --json` |
+| What is safe to delete? | `nodewatch prune --json` |
+
+## Reading the answers
+
+- **Do not present a partial answer as a full one.** If a scan has
+  `"complete": false`, its sizes are minimums. `stopped_by` and `unreadable`
+  say why. `failed` lists drives that could not be scanned at all.
+- **`null` means not known, never zero.** `not_checked` in the report lists
+  what could not be measured, often because it needs root.
+- To find what fills a drive, scan it, then scan its biggest folder. This is
+  faster than one deep scan.
+- In `writers`, the rate covers everything a process writes, on all drives.
+  Do not say a process writes that fast to one particular drive.
+- In `history`, check `baseline.age_secs`: the nearest snapshot may be much
+  newer than you asked for. `baseline: null` means there is no record yet.
+  `not_mounted_now` lists drives that have disappeared, `could_not_be_read`
+  those that are mounted but gave no answer.
+- CPU figures for processes: 100 is one full core.
+- Fields ending in `_bytes`, `_pct` and `_secs` are bytes, percent and
+  seconds. `*_kbs` and `rss_kb` are KiB.
+
+## Deleting
+
+`nodewatch prune` only lists regenerable caches and the user's own temporary
+folders in which nothing changed for a day. Those folders cannot be rebuilt, so
+it is still the user's decision:
+
+1. Run `nodewatch prune --json`.
+2. Show the user the ids, sizes and `consequence`, and ask which to delete.
+3. Delete only what they chose:
+   `nodewatch prune --apply --id go-build-cache --yes --json`
+4. Report `deleted` (or `partly_deleted`) for each item, and the real change in free space from
+   `drives`. `estimated_bytes` is only an estimate.
+
+Never use `--all` unless the user asked for everything. An item that is in use
+is skipped, with the reason in `message`; do not delete it another way.
+
+## Exit codes and errors
+
+0 ok, 64 bad usage, 66 path or id not found, 69 not available on this system,
+70 failed (or something was not deleted), 77 permission denied, 130
+interrupted. `nodewatch doctor` also exits 1 for warnings and 2 for critical
+problems; that is a result, not an error.
+
+With `--json`, errors are one JSON object on stderr:
+`{"error": {"code", "message", "hint", "exit_code"}}`.
+
+`history` compares with snapshots. `report` and `history` save one at most once
+an hour; `status` saves one every time, unless given `--no-record`.

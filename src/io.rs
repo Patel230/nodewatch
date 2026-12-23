@@ -2,6 +2,7 @@
 //! (diskstats is Linux-specific); other platforms return empty.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -100,10 +101,10 @@ fn rates(
 }
 
 /// Sample twice `interval` apart and return per-device rates.
-pub fn sample_rates(interval: Duration) -> Vec<Rate> {
+pub fn sample_rates(interval: Duration, cancel: &AtomicBool) -> Vec<Rate> {
     let start = Instant::now();
     let before = counters();
-    std::thread::sleep(interval);
+    crate::stop::sleep(interval, cancel);
     // Divide by the time that really passed: a busy machine oversleeps.
     let secs = start.elapsed().as_secs_f64();
     rates(&before, &counters(), secs)
@@ -169,7 +170,7 @@ mod tests {
     }
     #[test]
     fn rates_non_negative() {
-        for r in &sample_rates(Duration::from_millis(50)) {
+        for r in &sample_rates(Duration::from_millis(50), &AtomicBool::new(false)) {
             assert!(r.read_kbs >= 0.0 && r.write_kbs >= 0.0);
         }
     }

@@ -1,306 +1,1100 @@
-//! Command execution shared by CLI subcommands and the TUI command palette.
-//! Every command returns text for display. `run` never deletes anything;
-//! `prune_apply_text` does, and is allowlist-only.
+//! What each command does. The CLI, the TUI palette and the MCP server all
+//! call `run`, so they cannot disagree. Nothing here prints, and `run` never
+//! deletes anything.
 
-use crate::prune::{Candidate, ToolOutput};
-use crate::{disk, render, state};
-use anyhow::Result;
+use crate::cli::Cmd;
+use crate::doctor::{self, Check, Severity};
+use crate::failure::Failure;
+use crate::prune::{Applied, Candidate};
+use crate::render::{self, clean, fmt_signed_delta, truncate, Paint};
+use crate::scan::{self, Progress};
+use crate::system::{self, SystemInfo};
+use crate::{disk, io, smart, state, when};
+use disk::{human, Stats};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::fmt::Write;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-pub fn run(cmd: &str, args: &[String]) -> Result<String> {
-    let mut out = String::new();
+/// Version of the JSON objects that carry it. Adding fields does not change
+/// it; removing or redefining one does.
+const SCHEMA: u32 = 1;
+
+pub struct Output {
+    pub text: String,
+    pub json: Value,
+    pub exit: u8,
+    /// Something went wrong that did not stop the command.
+    pub warning: Option<String>,
+}
+
+impl Output {
+    fn new(text: String, json: Value) -> Self {
+        Self {
+            text,
+            json,
+            exit: 0,
+            warning: None,
+        }
+    }
+}
+
+pub struct Ctx<'a> {
+    pub paint: Paint,
+    /// The caller wants JSON, and so an answer in bounded time.
+    pub json: bool,
+    pub cancel: &'a AtomicBool,
+    pub progress: &'a Progress,
+}
+
+type Outcome = Result<Output, Failure>;
+
+pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
     match cmd {
-        "status" => {
-            for st in disk::all_stats()? {
-                out.push_str(&render::gauge_line(&st));
-                out.push('\n');
-            }
-            if !args.iter().any(|a| a == "--no-record") {
-                let snap = state::Snapshot {
-                    ts: state::now_unix(),
-                    mounts: disk::all_stats()?
-                        .iter()
-                        .map(|s| state::MountStat {
-                            device: s.mount.device.clone(),
-                            mountpoint: s.mount.mountpoint.clone(),
-                            size: s.size,
-                            used: s.used,
-                            inodes_used: s.inodes_used,
-                            inodes: s.inodes,
-                        })
-                        .collect(),
-                };
-                let _ = state::append_snapshot(&snap);
-            }
-        }
-        "sys" => {
-            out.push_str(&crate::commands::cmd_sys_text(args)?);
-        }
-        "scan" => {
-            let targets: Vec<String> = match args.first() {
-                Some(m) if !m.starts_with('-') => vec![m.clone()],
-                _ => disk::all_stats()?
-                    .into_iter()
-                    .map(|s| s.mount.mountpoint)
-                    .collect(),
+        Cmd::Report => report(ctx),
+        Cmd::Doctor { all } => Ok(doctor_cmd(*all, ctx)),
+        Cmd::Status { no_record } => status(*no_record, ctx),
+        Cmd::Scan {
+            path,
+            top,
+            files,
+            depth,
+            by,
+            timeout,
+        } => {
+            let opts = scan::Options {
+                top: *top,
+                files: *files,
+                depth: *depth as usize,
+                by: *by,
+                deadline: scan::deadline(timeout.unwrap_or(if ctx.json { 60 } else { 0 })),
+                ..Default::default()
             };
-            for t in &targets {
-                out.push_str(&format!("== {t} ==\n"));
-                for d in disk::top_dirs(t, 10).unwrap_or_default() {
-                    out.push_str(&format!("  {:>9}  {}\n", disk::human(d.bytes), d.path));
-                }
-                out.push_str("-- biggest files --\n");
-                for f in disk::largest_files(t, 10).unwrap_or_default() {
-                    out.push_str(&format!("  {:>9}  {}\n", disk::human(f.bytes), f.path));
-                }
-                out.push('\n');
-            }
+            scan_cmd(path.as_deref(), opts, ctx)
         }
-        "writers" => {
-            let targets: Vec<String> = match args.first() {
-                Some(m) if !m.starts_with('-') => vec![m.clone()],
-                _ => disk::all_stats()?
-                    .into_iter()
-                    .map(|s| s.mount.mountpoint)
-                    .collect(),
-            };
-            for t in &targets {
-                let ws = crate::writers::writers_for(t).unwrap_or_default();
-                out.push_str(&format!("== {t}: {} writers ==\n", ws.len()));
-                for w in ws.iter().take(15) {
-                    out.push_str(&format!(
-                        "  pid {:>7}  {:>4} files  {}\n",
-                        w.pid,
-                        w.files,
-                        truncate(&w.cmd, 110)
-                    ));
-                    out.push_str(&format!("      e.g. {}\n", truncate(&w.sample, 110)));
-                }
-            }
+        Cmd::Writers { path, sample, top } => writers(path.as_deref(), *sample, *top, ctx),
+        Cmd::Prune { apply: false, .. } => Ok(prune_list(&crate::prune::candidates(ctx.cancel))),
+        Cmd::Prune { apply: true, .. } => Err(Failure::usage("deleting needs confirmation")),
+        Cmd::History { since, last } => history(since, *last),
+        Cmd::Sys { procs, by } => sys(*procs, *by),
+        // Off Linux there is nothing to read these from.
+        Cmd::Io | Cmd::Smart if cfg!(not(target_os = "linux")) => {
+            Err(Failure::unavailable("this command only works on Linux"))
         }
-        // Always a dry run. The TUI handles `prune --apply` itself, because
-        // it has to ask first (see tui.rs).
-        "prune" => {
-            let cands = crate::prune::candidates();
-            out.push_str(&prune_list_text(&cands));
-            if !cands.is_empty() {
-                out.push_str("dry-run — `:prune --apply` asks for confirmation, then deletes\n");
-            }
+        Cmd::Io => Ok(io_cmd(ctx)),
+        Cmd::Smart => {
+            let infos = smart::all();
+            Ok(Output::new(smart::text(&infos), to_json(&infos)))
         }
-        "history" => {
-            let snaps = state::load_recent(10)?;
-            if snaps.is_empty() {
-                out.push_str("no history yet — run `:status` once\n");
-            } else if snaps.len() < 2 {
-                out.push_str("need ≥2 snapshots — run `:status` again\n");
-            } else {
-                let (prev, cur) = (&snaps[snaps.len() - 2], &snaps[snaps.len() - 1]);
-                out.push_str(&format!("growth since {} → {}:\n", prev.ts, cur.ts));
-                for (mp, delta) in state::diff(prev, cur) {
-                    out.push_str(&format!(
-                        "  {:<28} {:>12}\n",
-                        mp,
-                        render::fmt_signed_delta(delta)
-                    ));
-                }
-            }
-        }
-        "smart" => {
-            let infos = crate::smart::all();
-            if infos.is_empty() {
-                out.push_str(crate::smart::empty_reason());
-                out.push('\n');
-            } else {
-                for info in &infos {
-                    out.push_str(&info.line());
-                    out.push('\n');
-                }
-            }
-        }
-        "doctor" => {
-            let checks = crate::doctor::run(crate::doctor::Thresholds::default());
-            for c in &checks {
-                let tag = match c.severity {
-                    crate::doctor::Severity::Ok => " OK ",
-                    crate::doctor::Severity::Warn => "WARN",
-                    crate::doctor::Severity::Crit => "CRIT",
-                };
-                out.push_str(&format!("[{tag}] {:<28} {}\n", c.name, c.detail));
-            }
-        }
-        "io" => {
-            for r in crate::io::sample_rates(std::time::Duration::from_secs(1)) {
-                out.push_str(&format!(
-                    "{:<10} {:>9.1} KiB/s read  {:>9.1} KiB/s write\n",
-                    r.device, r.read_kbs, r.write_kbs
-                ));
-            }
-        }
-        "help" => out.push_str(HELP),
-        other => {
-            out.push_str(&format!("unknown command `{other}` — try `:help`\n"));
+        Cmd::Guide => Ok(Output::new(GUIDE.into(), json!({ "guide": GUIDE }))),
+        Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } => {
+            Err(Failure::usage("this command only works from a shell"))
         }
     }
-    Ok(out)
 }
 
-/// What pruning would delete, with a total.
-pub fn prune_list_text(cands: &[Candidate]) -> String {
-    if cands.is_empty() {
-        return "nothing to prune\n".into();
+pub const GUIDE: &str = include_str!("../skills/nodewatch/SKILL.md");
+
+fn to_json(v: &impl Serialize) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+/// Add fields to the object form of `v`.
+fn with(v: &impl Serialize, extra: Value) -> Value {
+    let mut v = to_json(v);
+    if let (Some(o), Value::Object(extra)) = (v.as_object_mut(), extra) {
+        o.extend(extra);
     }
-    let total: u64 = cands.iter().map(|c| c.bytes).sum();
-    let mut out = format!(
-        "{} candidates, ~{} reclaimable\n",
-        cands.len(),
-        disk::human(total)
+    v
+}
+
+// ---- report ----------------------------------------------------------------
+
+fn drive_json(st: &Stats, all: &[Stats]) -> Value {
+    json!({
+        "mountpoint": st.mount.mountpoint,
+        "also_mounted_at": disk::aliases(all, &st.mount.mountpoint),
+        "size_bytes": st.size,
+        "used_bytes": st.used,
+        "free_bytes": st.avail,
+        "used_pct": st.used_pct(),
+        "inodes_pct": st.inode_pct().map(round1),
+    })
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn report(ctx: &Ctx) -> Outcome {
+    let disks = disk::readings().map_err(|e| format!("{e:#}"));
+    let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
+    let now = system::activity(5, system::ProcSort::Cpu);
+    let checks = doctor::check(
+        &doctor::Thresholds::default(),
+        disks.clone(),
+        sys.clone(),
+        &smart::all(),
     );
-    for c in cands {
-        out.push_str(&format!(
-            "{:>10}  {}  {}\n",
-            disk::human(c.bytes),
-            c.label(),
-            c.desc
-        ));
+    let disks = disks.unwrap_or_default().mounts;
+    let by = |want: &dyn Fn(&Check) -> bool| -> Vec<&Check> {
+        checks.iter().filter(|c| want(c)).collect()
+    };
+    let problems = by(&|c| c.is_problem());
+    let unknown = by(&|c| c.severity == Severity::Unknown);
+
+    let mut text = String::new();
+    let p = ctx.paint;
+    if let Ok(s) = &sys {
+        let up = system::fmt_uptime(s.uptime_secs);
+        let _ = writeln!(text, "{}   up {up}", p.bold(&s.hostname));
     }
-    out
+    let _ = writeln!(text, "{}", summary_line(&checks, p));
+    for c in &problems {
+        let _ = writeln!(text, "  {}", check_line(c, p));
+    }
+    let _ = writeln!(text);
+    if let Ok(s) = &sys {
+        let _ = write!(
+            text,
+            "Memory  {} of {} used",
+            human(s.mem.total.saturating_sub(s.mem.available)),
+            human(s.mem.total)
+        );
+        if s.swap.total > 0 {
+            let _ = write!(
+                text,
+                "     Swap  {} of {} used",
+                human(s.swap.used),
+                human(s.swap.total)
+            );
+        }
+        if let Some(c) = now.cpu_pct {
+            let _ = write!(text, "     CPU  {c:.0}%");
+        }
+        let _ = writeln!(text, "\n");
+    }
+    let _ = writeln!(text, "What to do:      nodewatch doctor");
+    let _ = writeln!(text, "Live dashboard:  nodewatch watch");
+    let _ = writeln!(text, "All commands:    nodewatch --help");
+
+    let ts = state::now_unix();
+    let json = json!({
+        "schema_version": SCHEMA,
+        "time": when::rfc3339(ts),
+        "overall": doctor::overall(&checks),
+        "problems": problems,
+        "not_checked": unknown,
+        "checks_ok": doctor::count(&checks, Severity::Ok),
+        "host": sys.as_ref().ok().map(|s| json!({
+            "hostname": s.hostname,
+            "os": s.os,
+            "kernel": s.kernel,
+            "uptime_secs": s.uptime_secs,
+        })),
+        "cpu": sys.as_ref().ok().map(|s| json!({
+            "threads": s.cpu.threads,
+            "usage_now_pct": now.cpu_pct.map(round1),
+            "load_1_5_15_min": cfg!(unix).then_some(s.load),
+        })),
+        "memory": sys.as_ref().ok().map(|s| json!({
+            "total_bytes": s.mem.total,
+            "available_bytes": s.mem.available,
+            "swap_total_bytes": s.swap.total,
+            "swap_used_bytes": s.swap.used,
+        })),
+        "drives": disks
+            .iter()
+            .filter(|s| s.alias_of.is_none())
+            .map(|s| drive_json(s, &disks))
+            .collect::<Vec<_>>(),
+        "busiest_processes": procs_json(&now.procs, false),
+    });
+    let mut out = Output::new(text, json);
+    out.warning = not_saved(state::record_if_due(&disks));
+    Ok(out)
 }
 
-/// DELETES exactly the given candidates and reports the result.
-pub fn prune_apply_text(cands: &[Candidate]) -> String {
-    let mut out = String::new();
-    let mut freed: u64 = 0;
-    for c in cands {
-        match crate::prune::apply(c, ToolOutput::Capture) {
-            Ok(a) => {
-                freed += a.bytes;
-                out.push_str(&format!("  freed {} ({})", disk::human(a.bytes), c.label()));
-                if let Some(note) = a.note {
-                    out.push_str(&format!(" — {note}"));
-                }
-                out.push('\n');
-            }
-            Err(e) => out.push_str(&format!("  FAILED {}: {e:#}\n", c.label())),
+fn not_saved(r: anyhow::Result<()>) -> Option<String> {
+    r.err()
+        .map(|e| format!("no snapshot saved for `history`: {e:#}"))
+}
+
+// ---- doctor ----------------------------------------------------------------
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn summary_line(checks: &[Check], p: Paint) -> String {
+    let crit = doctor::count(checks, Severity::Crit);
+    let warn = doctor::count(checks, Severity::Warn);
+    let unknown = doctor::count(checks, Severity::Unknown);
+    let mut parts = Vec::new();
+    if crit > 0 {
+        parts.push(p.severity(Severity::Crit, &format!("{crit} critical")));
+    }
+    if warn > 0 {
+        let s = plural(warn, "warning", "warnings");
+        parts.push(p.severity(Severity::Warn, &s));
+    }
+    if parts.is_empty() {
+        parts.push(p.severity(Severity::Ok, "No problems found"));
+    }
+    parts.push(format!("{} ok", doctor::count(checks, Severity::Ok)));
+    if unknown > 0 {
+        parts.push(format!("{unknown} not checked"));
+    }
+    parts.join(", ")
+}
+
+fn check_line(c: &Check, p: Paint) -> String {
+    format!(
+        "{}  {:<21} {}",
+        p.severity(c.severity, &format!("{:<4}", c.severity.tag())),
+        clean(&c.name),
+        clean(&c.detail)
+    )
+}
+
+fn doctor_cmd(all: bool, ctx: &Ctx) -> Output {
+    let checks = doctor::run(doctor::Thresholds::default());
+    let p = ctx.paint;
+    let mut text = summary_line(&checks, p) + "\n";
+    for c in checks.iter().filter(|c| c.severity != Severity::Ok) {
+        let _ = writeln!(text, "\n{}", check_line(c, p));
+        for n in &c.next {
+            let _ = writeln!(text, "      -> {:<36} {}", clean(&n.command), n.why);
+        }
+        if let Some(a) = c.advice {
+            let _ = writeln!(text, "      -> {a}");
         }
     }
-    out.push_str(&format!("freed {} (estimated)\n", disk::human(freed)));
-    out
+    let ok: Vec<&Check> = checks
+        .iter()
+        .filter(|c| c.severity == Severity::Ok)
+        .collect();
+    if all && !ok.is_empty() {
+        let _ = writeln!(text);
+        for c in ok {
+            let _ = writeln!(text, "{}", check_line(c, p));
+        }
+    } else if !all && !ok.is_empty() {
+        let _ = writeln!(
+            text,
+            "\n{}",
+            p.dim("Checks that passed: nodewatch doctor --all")
+        );
+    }
+    Output {
+        exit: doctor::exit_code(&checks),
+        ..Output::new(text, to_json(&checks))
+    }
 }
 
-pub const HELP: &str = "\
-commands (type : then Enter):
-  :status [--no-record]   drive gauges + inodes (appends history snapshot)
-  :sys [--procs N]        full machine: CPU, RAM, devices, temps, processes
-  :scan [mount]           top dirs + biggest files (default: all drives)
-  :writers [mount]        processes with open files (default: all drives)
-  :prune                  safe cleanup candidates (dry-run)
-  :prune --apply          list, ask, then delete (allowlist only)
-  :history                growth since previous snapshot
-  :smart                  SMART health (needs root for most drives)
-  :doctor                 threshold alerts: disk/inode/temp/swap/load
-  :io                     disk I/O rates over a 1s sample
-  :help                   this help
-  :clear                  clear the output panel
-  :q                      quit
-keys: 1 disks · 2 system · 3 processes · j/k select · r refresh";
+// ---- status ----------------------------------------------------------------
 
-pub fn cmd_sys_text(args: &[String]) -> Result<String> {
-    let procs: usize = args
+fn status(no_record: bool, ctx: &Ctx) -> Outcome {
+    let disk::Readings {
+        mounts: stats,
+        failed,
+    } = disk::readings()?;
+    let mut text = format!("{}\n", ctx.paint.bold(&render::gauge_header()));
+    for st in stats.iter().filter(|s| s.alias_of.is_none()) {
+        let line = clean(&render::gauge_line(st));
+        let line = match render::fullness(st) {
+            Severity::Ok => line,
+            sev => ctx.paint.severity(sev, &line),
+        };
+        let _ = writeln!(text, "{line}");
+        for a in disk::aliases(&stats, &st.mount.mountpoint) {
+            let _ = writeln!(text, "  (also mounted at {})", clean(a));
+        }
+    }
+    let json = stats
         .iter()
-        .position(|a| a == "--procs")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10);
-    let info = crate::system::SystemInfo::load_all()?;
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{}  ·  {}  ·  kernel {}  ·  up {}\n",
-        info.hostname,
-        info.os,
-        info.kernel,
-        crate::system::fmt_uptime(info.uptime_secs)
-    ));
-    out.push_str(&format!("load {:>5.2} {:>5.2} {:>5.2}   CPU {}  {} cores / {} threads  (max {:.0} MHz, since-boot usage {:.0}%)\n",
-        info.load[0], info.load[1], info.load[2], info.cpu.model, info.cpu.cores, info.cpu.threads, info.cpu.max_mhz, info.cpu.usage_pct));
-    for (zone, t) in &info.temps {
-        out.push_str(&format!("temp: {zone} {t:.0}°C\n"));
+        .map(|s| {
+            with(
+                s,
+                json!({
+                    "used_pct": s.used_pct(),
+                    "inodes_pct": s.inode_pct().map(round1),
+                }),
+            )
+        })
+        .collect();
+    let mut out = Output::new(text, json);
+    if !no_record {
+        out.warning = not_saved(state::append_snapshot(&state::Snapshot::now(&stats)));
     }
-    out.push_str(&format!(
-        "RAM  {} used / {} total  (free {}, avail {}, cache {})\n",
-        disk::human(info.mem.used),
-        disk::human(info.mem.total),
-        disk::human(info.mem.free),
-        disk::human(info.mem.available),
-        disk::human(info.mem.cached)
-    ));
-    if info.swap.total > 0 {
-        out.push_str(&format!(
-            "SWAP {} used / {} total\n",
-            disk::human(info.swap.used),
-            disk::human(info.swap.total)
-        ));
-    }
-    out.push_str("-- devices --\n");
-    for d in &info.devices {
-        out.push_str(&format!(
-            "  {:<10} {:>9}  {:<5} {:<34} serial={}  wear={}  temp={}\n",
-            d.name,
-            disk::human(d.size_bytes),
-            d.transport,
-            d.model,
-            d.serial,
-            d.wear_label(),
-            d.temp_label()
-        ));
-    }
-    out.push_str("-- disk IO (since boot) --\n");
-    for io in crate::system::disk_io() {
-        out.push_str(&format!(
-            "  {:<10} {:>9} read  {:>9} write  ({} reads / {} writes)\n",
-            io.device,
-            disk::human(io.read_bytes),
-            disk::human(io.write_bytes),
-            io.reads,
-            io.writes
-        ));
-    }
-    out.push_str("-- top processes (CPU now, 100% = one core) --\n");
-    for p in crate::system::top_processes(procs)? {
-        out.push_str(&format!(
-            "  {:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]\n",
-            p.pid,
-            p.cpu_pct,
-            p.mem_pct,
-            disk::human(p.rss_kb * 1024),
-            p.name,
-            p.state
-        ));
+    if !failed.is_empty() {
+        // The JSON is an array of drives that were read, so this goes beside it.
+        let list: Vec<String> = failed
+            .iter()
+            .map(|(m, why)| format!("{} ({why})", clean(m)))
+            .collect();
+        let w = format!("mounted, but could not be read: {}", list.join(", "));
+        out.warning = Some(match out.warning {
+            Some(first) => format!("{first}\n{w}"),
+            None => w,
+        });
     }
     Ok(out)
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        s.chars().take(max - 1).collect::<String>() + "…"
+// ---- scan ------------------------------------------------------------------
+
+fn scan_cmd(path: Option<&str>, opts: scan::Options, ctx: &Ctx) -> Outcome {
+    let mut failed: Vec<(String, Failure)> = Vec::new();
+    let roots: Vec<String> = match path {
+        Some(p) => vec![p.to_string()],
+        None => {
+            let r = disk::readings()?;
+            for (mount, why) in r.failed {
+                let f = Failure::failed(format!("{mount}: {why}"));
+                failed.push((mount, f));
+            }
+            r.mounts
+                .into_iter()
+                .filter(|s| s.alias_of.is_none())
+                .map(|s| s.mount.mountpoint)
+                .collect()
+        }
+    };
+    let mut text = String::new();
+    let mut scans = Vec::new();
+    for (i, root) in roots.iter().enumerate() {
+        // Share what is left of the time between the drives still to do.
+        let mut opts = opts.clone();
+        if let Some(d) = opts.deadline {
+            let now = std::time::Instant::now();
+            let left = d.saturating_duration_since(now);
+            opts.deadline = Some(now + left / (roots.len() - i) as u32);
+        }
+        let r = match scan::run(root, &opts, ctx.cancel, ctx.progress) {
+            Ok(r) => r,
+            Err(e) => {
+                let f = Failure::from(e);
+                let f = match f.code {
+                    "failed" => Failure::usage(f.message),
+                    "not_found" => f.hint("`nodewatch status` lists the drives"),
+                    _ => f,
+                };
+                failed.push((root.clone(), f));
+                continue;
+            }
+        };
+        if !scans.is_empty() {
+            text.push('\n');
+        }
+        scan_text(&r, &opts, ctx.paint, &mut text);
+        scans.push(r);
+    }
+    // One bad drive must not cost the answer about the others.
+    if scans.is_empty() && !failed.is_empty() {
+        return Err(failed.remove(0).1);
+    }
+    for (_, f) in &failed {
+        let _ = writeln!(text, "\nNot scanned: {}", clean(&f.message));
+    }
+    let failed: Vec<Value> = failed
+        .iter()
+        .map(|(root, f)| json!({ "root": root, "error": f }))
+        .collect();
+    let json = json!({ "schema_version": SCHEMA, "scans": scans, "failed": failed });
+    Ok(Output::new(text, json))
+}
+
+fn scan_text(r: &scan::Report, opts: &scan::Options, p: Paint, out: &mut String) {
+    let by_files = opts.by == scan::By::Files;
+    let partial = if r.complete { "" } else { " at least" };
+    let _ = writeln!(
+        out,
+        "{}  {partial}{}{}, {} files and folders",
+        p.bold(&clean(&r.root)),
+        if r.complete { "" } else { " " },
+        human(r.counted_bytes),
+        r.entries
+    );
+    let row = |out: &mut String, complete: bool, bytes: u64, entries: Option<u64>, path: &str| {
+        let more = if complete { ' ' } else { '>' };
+        let count = match entries {
+            Some(n) if by_files => format!("{n:>10} files  "),
+            _ => String::new(),
+        };
+        let _ = writeln!(out, "  {more}{:>9}  {count}{}", human(bytes), clean(path));
+    };
+    let _ = writeln!(out, "Biggest folders:");
+    for d in &r.dirs {
+        row(out, d.complete, d.bytes, Some(d.entries), &d.path);
+    }
+    if r.dirs_omitted > 0 {
+        let _ = writeln!(out, "   … {} more; use --top to see them", r.dirs_omitted);
+    }
+    if r.root_files_entries > 0 {
+        let (bytes, n) = (r.root_files_bytes, Some(r.root_files_entries));
+        row(
+            out,
+            r.root_files_complete,
+            bytes,
+            n,
+            "(files directly here)",
+        );
+    }
+    if !r.files.is_empty() {
+        let _ = writeln!(out, "Biggest files:");
+        for f in &r.files {
+            row(out, true, f.bytes, None, &f.path);
+        }
+    }
+    if let Some(why) = r.stopped_by {
+        let why = match why {
+            "timeout" => "Stopped at the time limit",
+            _ => "Stopped early",
+        };
+        let _ = writeln!(out, "{why}: sizes marked > are minimums.");
+    }
+    if r.unreadable.count > 0 {
+        let _ = writeln!(
+            out,
+            "Could not read {} (such as {}); sizes marked > leave them out. sudo shows all.",
+            plural(
+                r.unreadable.count as usize,
+                "folder or file",
+                "folders or files"
+            ),
+            clean(r.unreadable.examples.first().map_or("?", |s| s))
+        );
+    }
+    if let Some(used) = r.filesystem_used_bytes {
+        let gap = used.saturating_sub(r.counted_bytes);
+        // Small gaps are the filesystem's own bookkeeping.
+        if r.stopped_by.is_none() && gap > used / 20 {
+            let _ = writeln!(
+                out,
+                "The drive reports {} used, {} more than counted: unreadable folders, or deleted\nfiles still open (`nodewatch writers` shows those).",
+                human(used),
+                human(gap)
+            );
+        }
     }
 }
+
+// ---- writers ---------------------------------------------------------------
+
+#[cfg(not(target_os = "linux"))]
+fn writers(_: Option<&str>, _: u64, _: usize, _: &Ctx) -> Outcome {
+    Err(Failure::unavailable("`writers` only works on Linux"))
+}
+
+#[cfg(target_os = "linux")]
+fn writers(path: Option<&str>, sample: u64, top: usize, ctx: &Ctx) -> Outcome {
+    let r = crate::writers::run(path, Duration::from_secs(sample), top, ctx.cancel)?;
+    let mut text = format!(
+        "Writing to {}, measured over {:.1}s\n",
+        clean(r.target.as_deref().unwrap_or("any drive")),
+        r.sample_secs
+    );
+    let rate = |w: &crate::writers::Writer| match w.write_bytes_per_sec {
+        Some(b) => format!("{}/s", human(b as u64)),
+        None => "unknown".into(),
+    };
+    let label =
+        |w: &crate::writers::Writer| truncate(&clean(w.command.as_deref().unwrap_or(&w.name)), 55);
+    if r.writers.is_empty() {
+        text.push_str("  no process has a file open for writing there\n");
+    }
+    for w in &r.writers {
+        let _ = writeln!(text, "{:>12}  pid {:<8} {}", rate(w), w.pid, label(w));
+        if let Some(s) = w.sample_paths.first() {
+            let more = match w.open_for_write {
+                0 | 1 => String::new(),
+                n => format!(" (+{} more)", n - 1),
+            };
+            let _ = writeln!(text, "{:14}{}{more}", "", render::shorten(&clean(s), 54));
+        }
+        if w.deleted_open_bytes > 0 {
+            let _ = writeln!(
+                text,
+                "{:14}holds {} of deleted files; freed when it exits",
+                "",
+                human(w.deleted_open_bytes)
+            );
+        }
+    }
+    if r.writers_omitted > 0 {
+        let _ = writeln!(
+            text,
+            "  … {} more; use --top to see them",
+            r.writers_omitted
+        );
+    }
+    if !r.other_active_writers.is_empty() {
+        text.push_str(
+            "Also writing, but no open file seen there (short bursts, another drive, or a\ncontainer that sees the folder under another path):\n",
+        );
+        for w in &r.other_active_writers {
+            let _ = writeln!(text, "{:>12}  pid {:<8} {}", rate(w), w.pid, label(w));
+        }
+    }
+    text.push_str("Rates are for all drives together; Linux does not split them per drive.\n");
+    if r.processes_not_permitted > 0 {
+        let _ = writeln!(
+            text,
+            "{} processes of other users could not be checked; sudo includes them.",
+            r.processes_not_permitted
+        );
+    }
+    let json = with(
+        &r,
+        json!({
+            "schema_version": SCHEMA,
+            "rates_cover": "all drives together, per process",
+        }),
+    );
+    Ok(Output::new(text, json))
+}
+
+// ---- prune -----------------------------------------------------------------
+
+/// What pruning would delete, as text. Also shown before asking.
+pub fn prune_table(cands: &[Candidate]) -> String {
+    let mut out = String::new();
+    for c in cands {
+        let size = match c.bytes {
+            None => "unknown".into(),
+            Some(0) => "empty".into(),
+            Some(b) => human(b),
+        };
+        let _ = writeln!(
+            out,
+            "{size:>10}  {:<20} {}",
+            clean(&c.id),
+            clean(&c.description)
+        );
+    }
+    let tmp = |c: &&Candidate| c.id.starts_with("tmp:");
+    let (temps, all) = (cands.iter().filter(tmp).count(), cands.len());
+    if temps < all {
+        out.push_str("Caches are rebuilt when needed; the next builds are slower.\n");
+    }
+    if temps > 0 {
+        out.push_str(
+            "Temporary files are gone for good; nothing changed in them for over a day.\n",
+        );
+    }
+    out
+}
+
+fn prune_list(cands: &[Candidate]) -> Output {
+    let known: u64 = cands.iter().filter_map(|c| c.bytes).sum();
+    let json = json!({
+        "schema_version": SCHEMA,
+        "candidates": cands,
+        "known_bytes": known,
+        "note": "nothing was deleted",
+    });
+    if cands.is_empty() {
+        return Output::new("Nothing to delete.\n".into(), json);
+    }
+    let mut text = String::from("Can be deleted:\n");
+    text.push_str(&prune_table(cands));
+    for st in disk::drives().unwrap_or_default() {
+        let bytes: u64 = cands
+            .iter()
+            .filter(|c| c.mountpoint.as_ref() == Some(&st.mount.mountpoint))
+            .filter_map(|c| c.bytes)
+            .sum();
+        if bytes > 0 {
+            let after = Stats {
+                used: st.used.saturating_sub(bytes),
+                avail: st.avail + bytes,
+                ..st.clone()
+            };
+            let _ = writeln!(
+                text,
+                "\nWould free about {} on {}: from {:.0}% to about {:.0}% full.",
+                human(bytes),
+                clean(&st.mount.mountpoint),
+                st.used_pct(),
+                after.used_pct()
+            );
+        }
+    }
+    text.push_str(
+        "\nNothing deleted. To delete everything listed: nodewatch prune --apply\n\
+         To delete one item:                          nodewatch prune --apply --id ID\n",
+    );
+    Output::new(text, json)
+}
+
+pub fn prune_applied(a: &Applied) -> Output {
+    let mut text = String::new();
+    for r in &a.results {
+        let id = clean(&r.id);
+        let note = r.message.as_deref().map(clean);
+        let _ = match (r.deleted, note) {
+            (true, None) => writeln!(text, "  deleted      {id}"),
+            (true, Some(n)) => writeln!(text, "  deleted      {id} ({n})"),
+            (false, n) if r.partly_deleted => {
+                writeln!(text, "  PARTLY gone  {id}: {}", n.unwrap_or_default())
+            }
+            (false, n) => writeln!(text, "  NOT deleted  {id}: {}", n.unwrap_or_default()),
+        };
+    }
+    for d in &a.drives {
+        let _ = writeln!(
+            text,
+            "{}: {} free before, {} free now",
+            clean(&d.mountpoint),
+            human(d.free_bytes_before),
+            human(d.free_bytes_after)
+        );
+    }
+    Output {
+        exit: if a.all_deleted() { 0 } else { 70 },
+        warning: a
+            .log_error
+            .as_ref()
+            .map(|e| format!("this deletion was not logged: {e}")),
+        ..Output::new(text, with(a, json!({ "schema_version": SCHEMA })))
+    }
+}
+
+// ---- history ---------------------------------------------------------------
+
+fn history(since: &str, last: Option<usize>) -> Outcome {
+    let snaps = state::load()?;
+    if let Some(n) = last {
+        let shown = &snaps[snaps.len().saturating_sub(n)..];
+        let mut text = String::new();
+        for s in shown.iter().rev() {
+            let drives: Vec<String> = s
+                .mounts
+                .iter()
+                .map(|m| format!("{} {}", clean(&m.mountpoint), human(m.used)))
+                .collect();
+            let _ = writeln!(text, "{:<13} {}", when::local(s.ts), drives.join("  "));
+        }
+        let json = json!({
+            "schema_version": SCHEMA,
+            "snapshots": shown
+                .iter()
+                .map(|s| with(s, json!({ "time": when::rfc3339(s.ts) })))
+                .collect::<Vec<_>>(),
+            "snapshots_available": snaps.len(),
+        });
+        if text.is_empty() {
+            text = NO_HISTORY.into();
+        }
+        return Ok(Output::new(text, json));
+    }
+
+    let secs = when::parse_span(since).map_err(|e| Failure::usage(format!("{e:#}")))?;
+    let stats = disk::drives()?;
+    let now = state::now_unix();
+    // From now on there will be something to compare with.
+    let saved = not_saved(state::record_if_due(&stats));
+    let Some(base) = state::baseline(&snaps, secs as i64, now) else {
+        let reason = match snaps.is_empty() {
+            true => FIRST_SNAPSHOT,
+            false => "The saved snapshots are dated in the future, so the clock was wrong and growth is not known.\n",
+        };
+        let json = json!({
+            "schema_version": SCHEMA,
+            "requested_secs": secs,
+            "baseline": null,
+            "reason": reason.trim(),
+            "changes": [],
+        });
+        return Ok(Output {
+            warning: saved,
+            ..Output::new(reason.into(), json)
+        });
+    };
+    let age = now.saturating_sub(base.ts).max(0) as u64;
+    // Say so if the nearest snapshot is not really from the time asked about.
+    let close = age.abs_diff(secs) <= secs / 4;
+    let changes = state::growth(base, &stats, now);
+
+    let mut text = format!(
+        "Change since {} ({} ago)\n",
+        when::local(base.ts),
+        when::span(age)
+    );
+    let mut same = 0;
+    for c in &changes {
+        let mount = clean(&c.mountpoint);
+        match c.used_delta_bytes {
+            None => {
+                let _ = writeln!(text, "  {mount:<24} {}", c.note.unwrap_or("unknown"));
+            }
+            Some(0) => same += 1,
+            Some(d) => {
+                let full = match c.days_until_full {
+                    Some(days) if days < 1.0 => "   full within a day at this rate".into(),
+                    Some(days) if days < 60.0 => {
+                        format!("   full in about {days:.0} days at this rate")
+                    }
+                    _ => String::new(),
+                };
+                let _ = writeln!(text, "  {mount:<24} {:>10}{full}", fmt_signed_delta(d));
+            }
+        }
+    }
+    // Second mounts are in snapshots too, so compare with every mount.
+    let all = disk::readings()?;
+    let (unread, missing): (Vec<_>, Vec<_>) = state::missing(base, &all.mounts)
+        .into_iter()
+        .partition(|m| all.failed.iter().any(|(f, _)| f == m));
+    for m in &unread {
+        let _ = writeln!(text, "  {:<24} mounted, but could not be read", clean(m));
+    }
+    for m in &missing {
+        let _ = writeln!(text, "  {:<24} was mounted then, but is not now", clean(m));
+    }
+    if same > 0 {
+        let _ = writeln!(text, "  {}: no change", plural(same, "drive", "drives"));
+    }
+    if !close {
+        let _ = writeln!(
+            text,
+            "There is no snapshot from {} ago; this is the nearest one.",
+            when::span(secs)
+        );
+    }
+    let json = json!({
+        "schema_version": SCHEMA,
+        "requested_secs": secs,
+        "baseline": {
+            "time": when::rfc3339(base.ts),
+            "age_secs": age,
+            "matches_request": close,
+        },
+        "changes": changes,
+        "not_mounted_now": missing,
+        "could_not_be_read": unread,
+        "snapshots_available": snaps.len(),
+    });
+    Ok(Output {
+        warning: saved,
+        ..Output::new(text, json)
+    })
+}
+
+const FIRST_SNAPSHOT: &str = "Growth is not known yet: there was no earlier snapshot to compare with. One is saved now, so ask again later.\n";
+const NO_HISTORY: &str =
+    "No snapshots yet, so growth is not known. `nodewatch status` saves one each time it runs.\n";
+
+// ---- sys -------------------------------------------------------------------
+
+fn procs_json(procs: &[system::ProcStat], commands: bool) -> Vec<Value> {
+    procs
+        .iter()
+        .map(|p| {
+            let mut v = with(p, json!({ "rss_bytes": p.rss_kb * 1024 }));
+            v["cpu_pct"] = json!(round1(p.cpu_pct));
+            v["mem_pct"] = json!(round1(p.mem_pct));
+            if commands {
+                v["command"] =
+                    json!(system::command_line(p.pid).map(|c| truncate(&c, system::MAX_COMMAND)));
+            }
+            v
+        })
+        .collect()
+}
+
+pub fn proc_header() -> String {
+    format!(
+        "{:>8} {:>7} {:>6} {:>9}  NAME",
+        "PID", "CPU", "MEM", "MEMORY"
+    )
+}
+
+pub fn proc_line(p: &system::ProcStat) -> String {
+    format!(
+        "{:>8} {:>6.1}% {:>5.1}% {:>9}  {}",
+        p.pid,
+        p.cpu_pct,
+        p.mem_pct,
+        human(p.rss_kb * 1024),
+        clean(&p.name)
+    )
+}
+
+/// The machine without its processes; also the TUI's System tab.
+pub fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) -> String {
+    let mut t = format!(
+        "{}   {}   kernel {}   up {}\n",
+        s.hostname,
+        s.os,
+        s.kernel,
+        system::fmt_uptime(s.uptime_secs)
+    );
+    let _ = writeln!(
+        t,
+        "CPU     {}, {} cores, {} threads",
+        s.cpu.model, s.cpu.cores, s.cpu.threads
+    );
+    if let Some(c) = cpu_now {
+        let _ = writeln!(t, "        {c:.0}% busy now");
+    }
+    let _ = writeln!(
+        t,
+        "Load    {:.1}  {:.1}  {:.1}   (1, 5 and 15 minutes; {} is fully busy)",
+        s.load[0], s.load[1], s.load[2], s.cpu.threads
+    );
+    let _ = writeln!(
+        t,
+        "Memory  {} available of {}   ({} file cache)",
+        human(s.mem.available),
+        human(s.mem.total),
+        human(s.mem.cached)
+    );
+    if s.swap.total > 0 {
+        let _ = writeln!(
+            t,
+            "Swap    {} used of {}",
+            human(s.swap.used),
+            human(s.swap.total)
+        );
+    }
+    if !s.temps.is_empty() {
+        let temps: Vec<String> = s
+            .temps
+            .iter()
+            .map(|(z, c)| format!("{} {c:.0}°C", system::sensor_label(z)))
+            .collect();
+        let _ = writeln!(t, "Temp    {}", temps.join("   "));
+    }
+    if !s.devices.is_empty() {
+        let _ = writeln!(t, "Drives");
+    }
+    for d in &s.devices {
+        let temp = d.temp_c.map_or(String::new(), |c| format!("  {c:.0}°C"));
+        let _ = writeln!(
+            t,
+            "  {:<9} {:>9}  {:<5} {}{temp}",
+            clean(&d.name),
+            human(d.size_bytes),
+            d.kind,
+            clean(&d.model)
+        );
+        if let Some(io) = ios.iter().find(|i| i.device == d.name) {
+            let _ = writeln!(
+                t,
+                "  {:9} {:>9} read, {} written since start-up",
+                "",
+                human(io.read_bytes),
+                human(io.write_bytes)
+            );
+        }
+    }
+    t
+}
+
+fn sys(procs: usize, by: system::ProcSort) -> Outcome {
+    let now = system::activity(procs, by);
+    let info = SystemInfo::load_all()?;
+    let ios = system::disk_io();
+    let mut text = sys_text(&info, now.cpu_pct, &ios);
+    let _ = writeln!(text, "Busiest processes (100% CPU = one core)");
+    let _ = writeln!(text, "{}", proc_header());
+    for p in &now.procs {
+        let _ = writeln!(text, "{}", proc_line(p));
+    }
+    let mut json = with(
+        &info,
+        json!({
+            "processes": procs_json(&now.procs, true),
+            "disk_io": ios,
+            "temperatures": info
+                .temps
+                .iter()
+                .map(|(z, c)| json!({
+                    "sensor": z,
+                    "measures": system::sensor_label(z),
+                    "celsius": c,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+    );
+    // `usage_pct` is the average since start-up; this is the present.
+    json["cpu"]["usage_now_pct"] = json!(now.cpu_pct.map(round1));
+    if info.cpu.max_mhz == 0.0 {
+        json["cpu"]["max_mhz"] = Value::Null;
+    }
+    if cfg!(not(unix)) {
+        json["load"] = Value::Null;
+    }
+    Ok(Output::new(text, json))
+}
+
+// ---- io --------------------------------------------------------------------
+
+fn io_cmd(ctx: &Ctx) -> Output {
+    let rates = io::sample_rates(Duration::from_secs(1), ctx.cancel);
+    let mut text = String::new();
+    for r in &rates {
+        let _ = writeln!(
+            text,
+            "{:<10} {:>10}/s read {:>10}/s write   ({:.0} reads/s, {:.0} writes/s)",
+            clean(&r.device),
+            human((r.read_kbs * 1024.0) as u64),
+            human((r.write_kbs * 1024.0) as u64),
+            r.reads_per_sec,
+            r.writes_per_sec
+        );
+    }
+    if rates.is_empty() {
+        text = "no drive activity could be read\n".into();
+    }
+    let json = rates
+        .iter()
+        .map(|r| {
+            with(
+                r,
+                json!({
+                    "read_bytes_per_sec": (r.read_kbs * 1024.0).round(),
+                    "write_bytes_per_sec": (r.write_kbs * 1024.0).round(),
+                }),
+            )
+        })
+        .collect();
+    Output::new(text, json)
+}
+
+// ---- TUI palette -----------------------------------------------------------
+
+/// Shown by `:help` in the TUI.
+pub const HELP: &str = "\
+Type : then a command, then Enter. They take the same options as in a shell.
+  :doctor                 what is wrong, and what to do about it
+  :scan [path]            what is using space (Esc stops it)
+  :writers [path]         who is writing
+  :prune                  what is safe to delete
+  :prune --apply          delete it, after asking (or --id ID for one item)
+  :history [--since 7d]   how much each drive grew
+  :status                 drives; saves a snapshot for :history
+  :sys   :io   :smart     machine, drive speed, drive health
+  :clear   :q             close this panel, quit
+Keys: 1 drives, 2 system, 3 processes, j/k select a drive, r refresh,
+PgUp/PgDn scroll, Esc close or stop, q quit";
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn unknown_command_is_friendly() {
-        let out = run("nope", &[]).unwrap();
-        assert!(out.contains("unknown command"));
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    fn run_line(line: &str) -> Outcome {
+        let cli = Cli::try_parse_from(line.split(' ')).unwrap();
+        let ctx = Ctx {
+            paint: Paint(false),
+            json: true,
+            cancel: &AtomicBool::new(false),
+            progress: &Progress::default(),
+        };
+        run(&cli.cmd.unwrap(), &ctx)
     }
+
     #[test]
-    fn help_lists_all_commands() {
-        for c in [
-            "status", "sys", "scan", "writers", "prune", "history", "smart", "doctor", "io",
-            "help", "clear",
+    fn existing_json_keeps_its_shape() {
+        // Scripts rely on these being arrays with these fields.
+        let has = |v: &Value, keys: &[&str]| {
+            for item in v.as_array().expect("array") {
+                for k in keys {
+                    assert!(item.get(k).is_some(), "{k} missing in {item}");
+                }
+            }
+        };
+        let status = run_line("nodewatch status --no-record").unwrap().json;
+        has(
+            &status,
+            &["mount", "size", "used", "avail", "inodes", "inodes_used"],
+        );
+        assert!(status[0]["mount"]["mountpoint"].is_string());
+        has(
+            &run_line("nodewatch doctor").unwrap().json,
+            &["name", "severity", "detail"],
+        );
+        has(
+            &run_line("nodewatch io").unwrap().json,
+            &[
+                "device",
+                "read_kbs",
+                "write_kbs",
+                "reads_per_sec",
+                "writes_per_sec",
+            ],
+        );
+        has(
+            &run_line("nodewatch smart").unwrap().json,
+            &["device", "passed", "needs_root", "temperature_c", "raw"],
+        );
+        let sys = run_line("nodewatch sys --procs 3").unwrap().json;
+        for k in [
+            "hostname", "load", "cpu", "mem", "swap", "devices", "temps", "disk_io",
         ] {
-            assert!(HELP.contains(c), "HELP missing {c}");
+            assert!(sys.get(k).is_some(), "{k}");
+        }
+        assert_eq!(sys["processes"].as_array().unwrap().len(), 3);
+        assert!(sys["processes"][0]["rss_kb"].is_u64());
+    }
+
+    #[test]
+    fn report_is_short_and_complete() {
+        let out = run_line("nodewatch report").unwrap();
+        let j = &out.json;
+        assert!(["ok", "warn", "crit"].contains(&j["overall"].as_str().unwrap()));
+        assert!(!j["drives"].as_array().unwrap().is_empty());
+        assert_eq!(out.exit, 0, "the verdict is in `overall`");
+        assert!(j.to_string().len() < 8000, "{} bytes", j.to_string().len());
+    }
+
+    #[test]
+    fn missing_paths_are_not_found() {
+        for line in ["nodewatch scan /nope-x", "nodewatch writers /nope-x"] {
+            let f = run_line(line).err().expect(line);
+            assert_eq!((f.code, f.exit), ("not_found", 66), "{line}");
+        }
+        let f = run_line("nodewatch history --since soon").err().unwrap();
+        assert_eq!(f.exit, 64);
+    }
+
+    #[test]
+    fn run_never_deletes() {
+        for line in [
+            "nodewatch prune --apply",
+            "nodewatch prune --apply --all --yes",
+        ] {
+            assert!(run_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn guide_and_help_match_the_commands() {
+        use clap::CommandFactory;
+        let known: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        for (doc, prefix) in [(GUIDE, "nodewatch "), (HELP, ":")] {
+            for part in doc.split(prefix).skip(1) {
+                let word: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase())
+                    .collect();
+                let next = part.chars().nth(word.len());
+                // Only words written as commands: followed by a space, a
+                // newline or a closing backtick, and in code style.
+                if word.is_empty() || !matches!(next, Some(' ' | '\n' | '`') | None) {
+                    continue;
+                }
+                let ok = known.contains(&word) || ["clear", "q", "help"].contains(&word.as_str());
+                assert!(ok, "`{prefix}{word}` is not a command");
+            }
         }
     }
 }

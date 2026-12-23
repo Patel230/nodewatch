@@ -1,9 +1,12 @@
 //! Drive discovery and usage via /proc/self/mounts + statvfs.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Mount {
@@ -21,6 +24,10 @@ pub struct Stats {
     pub avail: u64,
     pub inodes: u64,
     pub inodes_used: u64,
+    /// Set if this is a second mount of a drive listed under another
+    /// mountpoint (a bind mount), so it is not counted twice.
+    #[serde(default)]
+    pub alias_of: Option<String>,
 }
 
 impl Stats {
@@ -33,11 +40,9 @@ impl Stats {
         }
         (self.used as u128 * 100).div_ceil(usable) as f64
     }
-    pub fn inode_pct(&self) -> f64 {
-        if self.inodes == 0 {
-            return 0.0;
-        }
-        self.inodes_used as f64 / self.inodes as f64 * 100.0
+    /// None where the filesystem has no fixed number of inodes (FAT, btrfs).
+    pub fn inode_pct(&self) -> Option<f64> {
+        (self.inodes > 0).then(|| self.inodes_used as f64 / self.inodes as f64 * 100.0)
     }
 }
 
@@ -62,6 +67,10 @@ pub fn scan() -> Result<Vec<Mount>> {
             continue;
         }
         if !seen.insert(format!("{dev}|{mp}")) {
+            continue;
+        }
+        // Containers mount single files, such as /etc/hosts.
+        if Path::new(&unescape(mp)).is_file() {
             continue;
         }
         out.push(Mount {
@@ -126,9 +135,11 @@ pub fn stat(m: &Mount) -> Result<Stats> {
         .map_err(|_| anyhow::anyhow!("mountpoint contains NUL"))?;
     let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
     if rc != 0 {
-        bail!("statvfs {} failed", m.mountpoint);
+        return Err(std::io::Error::last_os_error().into());
     }
-    let bsize = st.f_bsize as u64;
+    // Blocks are counted in f_frsize; f_bsize is only the preferred I/O size
+    // (1 MiB on macOS).
+    let bsize = st.f_frsize as u64;
     Ok(Stats {
         mount: m.clone(),
         size: st.f_blocks as u64 * bsize,
@@ -136,6 +147,7 @@ pub fn stat(m: &Mount) -> Result<Stats> {
         avail: st.f_bavail as u64 * bsize,
         inodes: st.f_files as u64,
         inodes_used: (st.f_files - st.f_ffree) as u64,
+        alias_of: None,
     })
 }
 
@@ -155,6 +167,7 @@ pub fn stat(m: &Mount) -> Result<Stats> {
                 avail,
                 inodes: 0,
                 inodes_used: 0,
+                alias_of: None,
             });
         }
     }
@@ -165,109 +178,176 @@ pub fn stat(m: &Mount) -> Result<Stats> {
         avail: 0,
         inodes: 0,
         inodes_used: 0,
+        alias_of: None,
     })
 }
 
-pub fn all_stats() -> Result<Vec<Stats>> {
-    let mut out = Vec::new();
+#[derive(Debug, Clone, Default)]
+pub struct Readings {
+    /// Every mount of a real drive, second mounts included (see `alias_of`).
+    pub mounts: Vec<Stats>,
+    /// Drives of which no mount could be read: (mountpoint, reason).
+    pub failed: Vec<(String, String)>,
+}
+
+pub fn readings() -> Result<Readings> {
+    let mut out = Readings::default();
+    let mut failed = Vec::new();
     for m in scan()? {
-        if let Ok(s) = stat(&m) {
-            out.push(s);
+        match stat(&m) {
+            Ok(s) => out.mounts.push(s),
+            Err(e) => failed.push((m, format!("{e:#}"))),
         }
     }
+    out.failed = unread_drives(&out.mounts, failed);
+    mark_aliases(&mut out.mounts, &bind_mounts());
     Ok(out)
 }
 
-/// DirSize is one directory's disk usage.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DirSize {
-    pub path: String,
-    pub bytes: u64,
-}
-
-/// Largest top-level children of root, by bytes. Stays on root's filesystem,
-/// so `/` leaves out other drives and /proc. Skips unreadable entries.
-pub fn top_dirs(root: &str, max: usize) -> Result<Vec<DirSize>> {
-    let never = AtomicBool::new(false);
-    Ok(top_dirs_cancellable(root, max, &never)?.unwrap_or_default())
-}
-
-/// `top_dirs` that gives up and returns None soon after `cancel` is set.
-pub fn top_dirs_cancellable(
-    root: &str,
-    max: usize,
-    cancel: &AtomicBool,
-) -> Result<Option<Vec<DirSize>>> {
-    fs::read_dir(root).with_context(|| format!("read_dir {root}"))?;
-    let mut sizes: Vec<(String, u64)> = Vec::new();
-    // The walk is depth-first, so everything after a top-level directory
-    // belongs to it until the next depth-1 entry.
-    for e in walkdir::WalkDir::new(root)
-        .min_depth(1)
-        .follow_links(false)
-        .same_file_system(true)
-    {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        let Ok(e) = e else { continue };
-        if e.depth() == 1 {
-            // Mountpoints are yielded but not entered; do not list them as 0B.
-            if e.file_type().is_dir() && same_device(root, e.path()) {
-                sizes.push((e.path().to_string_lossy().into_owned(), 0));
-            }
-        } else if e.file_type().is_file() {
-            if let (Ok(md), Some(top)) = (e.metadata(), sizes.last_mut()) {
-                top.1 += md.len();
-            }
+/// Docker mounts folders of a drive in places only root can see. That hides
+/// nothing if the drive itself was read, so keep one entry per missing drive.
+fn unread_drives(read: &[Stats], failed: Vec<(Mount, String)>) -> Vec<(String, String)> {
+    let mut seen: Vec<String> = read.iter().map(|s| s.mount.device.clone()).collect();
+    let mut out = Vec::new();
+    for (m, why) in failed {
+        if !seen.contains(&m.device) {
+            seen.push(m.device);
+            out.push((m.mountpoint, why));
         }
     }
-    sizes.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
-    Ok(Some(
-        sizes
-            .into_iter()
-            .take(max)
-            .map(|(path, bytes)| DirSize { path, bytes })
+    out
+}
+
+/// The mounts that could be read.
+pub fn all_stats() -> Result<Vec<Stats>> {
+    Ok(readings()?.mounts)
+}
+
+/// Each drive once.
+pub fn drives() -> Result<Vec<Stats>> {
+    let mut all = all_stats()?;
+    all.retain(|s| s.alias_of.is_none());
+    Ok(all)
+}
+
+/// Where else this drive is mounted.
+pub fn aliases<'a>(all: &'a [Stats], mountpoint: &str) -> Vec<&'a str> {
+    all.iter()
+        .filter(|s| s.alias_of.as_deref() == Some(mountpoint))
+        .map(|s| s.mount.mountpoint.as_str())
+        .collect()
+}
+
+/// A mount is an alias if another mount of the same device shows all of it.
+/// Two mounts can also show different folders of a drive, as in containers
+/// and with btrfs; then neither is an alias.
+fn mark_aliases(all: &mut [Stats], binds: &HashMap<String, String>) {
+    let root = |s: &Stats| {
+        let r = binds.get(&s.mount.mountpoint);
+        Path::new(r.map_or("/", String::as_str)).to_path_buf()
+    };
+    let roots: Vec<_> = all.iter().map(root).collect();
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|i| roots[*i].components().count());
+    for (n, i) in order.iter().enumerate() {
+        all[*i].alias_of = order[..n]
+            .iter()
+            .find(|k| {
+                all[**k].alias_of.is_none()
+                    && all[**k].mount.device == all[*i].mount.device
+                    && roots[*i].starts_with(&roots[**k])
+            })
+            .map(|k| all[*k].mount.mountpoint.clone());
+    }
+}
+
+/// Used bytes of the drive mounted at `path`, if that shows the whole drive.
+pub fn whole_drive_used(path: &str) -> Option<u64> {
+    let all = all_stats().ok()?;
+    let s = all.iter().find(|s| s.mount.mountpoint == path)?;
+    (!bind_mounts().contains_key(path)).then_some(s.used)
+}
+
+/// Mountpoints that show only a folder of their filesystem, and which one.
+#[cfg(target_os = "linux")]
+fn bind_mounts() -> HashMap<String, String> {
+    // "36 35 98:0 /root/of/mount /mountpoint options..."
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(' ').skip(3);
+            let (root, mountpoint) = (f.next()?, f.next()?);
+            (root != "/").then(|| (unescape(mountpoint), unescape(root)))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_mounts() -> HashMap<String, String> {
+    HashMap::new()
+}
+
+/// Something mounted at or below `p`, on whatever kind of filesystem.
+pub fn mount_inside(p: &Path) -> Option<String> {
+    fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4).map(unescape))
+        .find(|m| Path::new(m).starts_with(p))
+}
+
+/// Every path under which the same folder can be reached. None if it is a
+/// whole drive.
+#[cfg(target_os = "linux")]
+pub fn names_of(path: &Path) -> Result<Option<Vec<PathBuf>>> {
+    Ok(names_in(&all_stats()?, &bind_mounts(), path))
+}
+
+#[cfg(target_os = "linux")]
+fn names_in(all: &[Stats], binds: &HashMap<String, String>, path: &Path) -> Option<Vec<PathBuf>> {
+    let root = |s: &Stats| {
+        let r = binds.get(&s.mount.mountpoint);
+        PathBuf::from(r.map_or("/", String::as_str))
+    };
+    let Some(home) = all
+        .iter()
+        .filter(|s| path.starts_with(&s.mount.mountpoint))
+        .max_by_key(|s| s.mount.mountpoint.len())
+    else {
+        return Some(vec![path.to_path_buf()]);
+    };
+    // Where the folder is inside its filesystem.
+    let inside = root(home).join(path.strip_prefix(&home.mount.mountpoint).ok()?);
+    if inside == Path::new("/") {
+        return None;
+    }
+    Some(
+        all.iter()
+            .filter(|s| s.mount.device == home.mount.device)
+            .filter_map(|s| {
+                let rest = inside.strip_prefix(root(s)).ok()?;
+                let mount = PathBuf::from(&s.mount.mountpoint);
+                // Joining nothing would add a slash.
+                Some(match rest.as_os_str().is_empty() {
+                    true => mount,
+                    false => mount.join(rest),
+                })
+            })
             .collect(),
-    ))
+    )
 }
 
-#[cfg(unix)]
-fn same_device(a: &str, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev(),
-        _ => true, // cannot tell; keep it listed
+/// The drive that holds `path`: the longest mountpoint above it.
+pub fn drive_of<'a>(all: &'a [Stats], path: &Path) -> Option<&'a Stats> {
+    let hit = all
+        .iter()
+        .filter(|s| path.starts_with(&s.mount.mountpoint))
+        .max_by_key(|s| s.mount.mountpoint.len())?;
+    match &hit.alias_of {
+        Some(main) => all.iter().find(|s| s.mount.mountpoint == *main),
+        None => Some(hit),
     }
-}
-
-#[cfg(not(unix))]
-fn same_device(_: &str, _: &std::path::Path) -> bool {
-    true
-}
-
-/// Biggest regular files under root, on the same filesystem.
-pub fn largest_files(root: &str, n: usize) -> Result<Vec<DirSize>> {
-    let mut files: Vec<(String, u64)> = Vec::new();
-    for e in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .same_file_system(true)
-    {
-        let Ok(e) = e else { continue };
-        if e.file_type().is_file() {
-            if let Ok(md) = e.metadata() {
-                if md.len() > 0 {
-                    files.push((e.path().to_string_lossy().into_owned(), md.len()));
-                }
-            }
-        }
-    }
-    files.sort_by_key(|(_, s)| std::cmp::Reverse(*s));
-    Ok(files
-        .into_iter()
-        .take(n)
-        .map(|(path, bytes)| DirSize { path, bytes })
-        .collect())
 }
 
 /// Human renders bytes as IEC units.
@@ -324,6 +404,7 @@ mod tests {
             avail,
             inodes: 0,
             inodes_used: 0,
+            alias_of: None,
         }
     }
     #[test]
@@ -337,34 +418,65 @@ mod tests {
         assert_eq!(stats(0, 10, 10).used_pct(), 0.0);
     }
     #[test]
-    fn top_dirs_sums_each_child_and_can_cancel() {
-        let root = std::env::temp_dir().join(format!("nodewatch-top-{}", std::process::id()));
-        fs::create_dir_all(root.join("big/nested")).unwrap();
-        fs::create_dir_all(root.join("small")).unwrap();
-        fs::write(root.join("big/a"), [0u8; 100]).unwrap();
-        fs::write(root.join("big/nested/b"), [0u8; 200]).unwrap();
-        fs::write(root.join("small/c"), [0u8; 10]).unwrap();
-        fs::write(root.join("loose"), [0u8; 999]).unwrap();
-        let path = root.to_str().unwrap();
-        let got = top_dirs(path, 10).unwrap();
-        let cancelled = top_dirs_cancellable(path, 10, &AtomicBool::new(true)).unwrap();
-        fs::remove_dir_all(&root).unwrap();
-        let sizes: Vec<u64> = got.iter().map(|d| d.bytes).collect();
-        assert_eq!(sizes, [300, 10]);
-        assert!(got[0].path.ends_with("big") && got[1].path.ends_with("small"));
-        assert!(cancelled.is_none());
-        assert!(top_dirs(path, 10).is_err(), "missing root is an error");
+    fn only_drives_seen_nowhere_are_unread() {
+        let mount = |dev: &str, mp: &str| Mount {
+            device: dev.into(),
+            mountpoint: mp.into(),
+            fstype: "ext4".into(),
+            options: String::new(),
+        };
+        let read = [stats(1, 1, 2)]; // /dev/x
+        let failed = ["/dev/x", "/dev/y", "/dev/y"]
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (mount(d, &format!("/{i}")), "why".to_string()))
+            .collect();
+        let got = unread_drives(&read, failed);
+        assert_eq!(got, [("/1".to_string(), "why".to_string())]);
     }
     #[test]
-    #[cfg(target_os = "linux")]
-    fn top_dirs_leaves_out_other_filesystems() {
-        // /dev is small and normally has /dev/shm or /dev/pts mounted in it.
-        for d in top_dirs("/dev", 1000).unwrap() {
-            assert!(
-                same_device("/dev", std::path::Path::new(&d.path)),
-                "{}",
-                d.path
-            );
+    fn a_drive_mounted_twice_counts_once() {
+        let mk = |dev: &str, mp: &str| {
+            let mut s = stats(1, 1, 2);
+            s.mount.device = dev.into();
+            s.mount.mountpoint = mp.into();
+            s
+        };
+        let mut all = vec![
+            mk("/dev/a", "/"),
+            mk("/dev/b", "/home/ci"),
+            mk("/dev/b", "/mnt/data"),
+        ];
+        let binds = HashMap::from([("/home/ci".to_string(), "/ci".to_string())]);
+        mark_aliases(&mut all, &binds);
+        let got: Vec<_> = all.iter().map(|s| s.alias_of.as_deref()).collect();
+        assert_eq!(got, [None, Some("/mnt/data"), None]);
+        assert_eq!(aliases(&all, "/mnt/data"), ["/home/ci"]);
+        // Different folders of one drive, and no mount of all of it.
+        let mut parts = vec![mk("/dev/c", "/data"), mk("/dev/c", "/logs")];
+        let roots = [("/data", "/v1"), ("/logs", "/v2")];
+        let roots = roots.map(|(m, r)| (m.to_string(), r.to_string())).into();
+        mark_aliases(&mut parts, &roots);
+        assert!(parts.iter().all(|s| s.alias_of.is_none()));
+        let drive = |p: &str| &drive_of(&all, Path::new(p)).unwrap().mount.mountpoint;
+        assert_eq!(drive("/home/ci/x"), "/mnt/data");
+        assert_eq!(drive("/home/cinema"), "/");
+        #[cfg(target_os = "linux")]
+        {
+            let names = |p: &str| {
+                let n = names_in(&all, &binds, Path::new(p))?;
+                Some(
+                    n.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            assert_eq!(names("/mnt/data"), None, "a whole drive");
+            let both = ["/home/ci/x", "/mnt/data/ci/x"].map(String::from).to_vec();
+            assert_eq!(names("/home/ci/x").as_ref(), Some(&both));
+            assert_eq!(names("/mnt/data/ci/x"), Some(both));
+            assert_eq!(names("/mnt/data/y").unwrap(), ["/mnt/data/y"]);
+            assert_eq!(names("/home/ci").unwrap(), ["/home/ci", "/mnt/data/ci"]);
         }
     }
     #[test]
