@@ -181,7 +181,11 @@ fn cmd_scan(mount: Option<&str>, top: usize, files: usize) -> Result<()> {
     for t in &targets {
         println!("== {t} ==");
         println!("-- top dirs --");
-        for d in disk::top_dirs(t, top).with_context(|| format!("scan {t}"))? {
+        let dirs = disk::top_dirs(t, top).with_context(|| format!("scan {t}"))?;
+        if dirs.is_empty() {
+            println!("  (no directories on this filesystem)");
+        }
+        for d in dirs {
             println!("  {:>9}  {}", human(d.bytes), d.path);
         }
         println!("-- biggest files --");
@@ -242,10 +246,10 @@ fn cmd_prune(apply: bool) -> Result<()> {
     }
     let mut freed: u64 = 0;
     for c in &cands {
-        match prune::apply(c) {
-            Ok(b) => {
-                freed += b;
-                println!("  freed {} ({})", human(b), c.label());
+        match prune::apply(c, prune::ToolOutput::Inherit) {
+            Ok(a) => {
+                freed += a.bytes;
+                println!("  freed {} ({})", human(a.bytes), c.label());
             }
             Err(e) => eprintln!("  FAILED {}: {e:#}", c.label()),
         }
@@ -322,7 +326,7 @@ fn cmd_sys(json: bool, procs: usize) -> Result<()> {
             io.writes
         );
     }
-    println!("-- top processes --");
+    println!("-- top processes (CPU now, 100% = one core) --");
     for p in system::top_processes(procs)? {
         println!(
             "  {:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
@@ -344,25 +348,11 @@ fn cmd_smart(json: bool) -> Result<()> {
         return Ok(());
     }
     if infos.is_empty() {
-        println!("smartctl not installed — install smartmontools for SMART health");
+        println!("{}", smart::empty_reason());
         return Ok(());
     }
     for info in &infos {
-        println!(
-            "{:<12} {:<10} temp={}  wear={}  power-on-hours={}  ({})",
-            info.device,
-            info.label(),
-            info.temperature_c
-                .map(|t| format!("{t:.0}°C"))
-                .unwrap_or_else(|| "--".into()),
-            info.wear_pct
-                .map(|w| format!("{w}%"))
-                .unwrap_or_else(|| "--".into()),
-            info.power_on_hours
-                .map(|h| h.to_string())
-                .unwrap_or_else(|| "--".into()),
-            info.raw
-        );
+        println!("{}", info.line());
     }
     Ok(())
 }

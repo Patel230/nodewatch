@@ -81,10 +81,11 @@ pub fn run(thresholds: Thresholds) -> Vec<Check> {
                 format!("disk {}", st.mount.mountpoint),
                 s,
                 format!(
-                    "{:.0}% used ({} / {})",
+                    "{:.0}% used ({} / {}, {} free)",
                     p,
                     disk::human(st.used),
-                    disk::human(st.size)
+                    disk::human(st.size),
+                    disk::human(st.avail)
                 ),
             ));
             let ip = st.inode_pct();

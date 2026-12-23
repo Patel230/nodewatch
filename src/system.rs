@@ -5,7 +5,10 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::fs;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemInfo {
@@ -382,75 +385,161 @@ fn read_temps() -> Vec<(String, f64)> {
 pub struct ProcStat {
     pub pid: u32,
     pub name: String,
-    pub cpu_pct: f64,
+    pub cpu_pct: f64, // current use; 100 = one full core
     pub mem_pct: f64,
     pub rss_kb: u64,
     pub state: String,
 }
 
-/// Top processes by CPU (ps-style, from /proc). cpu_pct is lifetime-average
-/// (jiffies / uptime) — good enough for ranking without a sampling window.
-#[cfg(target_os = "linux")]
+/// Shortest window that gives a usable CPU rate (ticks are 10 ms).
+pub const MIN_CPU_WINDOW: Duration = Duration::from_millis(500);
+
+/// Top processes by current CPU use, measured over a short sample.
+/// 100% is one full core.
 pub fn top_processes(n: usize) -> Result<Vec<ProcStat>> {
-    let uptime = read_uptime().max(1) as f64;
-    let total_kb: u64 = parse_meminfo()
-        .ok()
-        .and_then(|m| m.get("MemTotal").copied())
-        .unwrap_or(1);
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Ok(out);
-    };
-    for e in entries.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // comm is parenthesized and may contain spaces; parse after last ')'.
-        let Some(rparen) = stat.rfind(')') else {
-            continue;
-        };
-        let name = stat[stat.find('(').unwrap_or(0) + 1..rparen].to_string();
-        let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
-        // After comm: [0]=state [1]=ppid [2]=pgrp [3]=session [4]=tty_nr
-        // [5]=tpgid [6]=flags [7]=minflt [8]=cminflt [9]=majflt [10]=cmajflt
-        // [11]=utime [12]=stime [13]=cutime [14]=cstime [15]=priority
-        // [16]=nice [17]=num_threads [18]=itrealvalue [19]=starttime
-        // [20]=vsize [21]=rss [22]=rsslim
-        if fields.len() < 24 {
-            continue;
+    let mut sampler = ProcSampler::new();
+    sampler.sample(n);
+    std::thread::sleep(MIN_CPU_WINDOW);
+    Ok(sampler.sample(n).unwrap_or_default())
+}
+
+/// The parts of /proc/<pid>/stat we use.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq)]
+struct RawProc {
+    name: String,
+    state: String,
+    cpu_ticks: u64,
+    start_tick: u64,
+    rss_pages: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(stat: &str) -> Option<RawProc> {
+    // comm is parenthesized and may contain spaces; parse after last ')'.
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let name = stat.get(open + 1..close)?.to_string();
+    let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // After comm: [0]=state [1]=ppid [2]=pgrp [3]=session [4]=tty_nr
+    // [5]=tpgid [6]=flags [7]=minflt [8]=cminflt [9]=majflt [10]=cmajflt
+    // [11]=utime [12]=stime [13]=cutime [14]=cstime [15]=priority
+    // [16]=nice [17]=num_threads [18]=itrealvalue [19]=starttime
+    // [20]=vsize [21]=rss [22]=rsslim
+    let num = |i: usize| f.get(i)?.parse::<u64>().ok();
+    Some(RawProc {
+        name,
+        state: f.first()?.to_string(),
+        cpu_ticks: num(11)? + num(12)?,
+        start_tick: num(19)?,
+        rss_pages: num(21).unwrap_or(0),
+    })
+}
+
+/// Reads of every process, each with the moment it was read: a full pass
+/// takes long enough on a busy machine to skew a shared timestamp.
+#[cfg(target_os = "linux")]
+struct ProcSnapshot {
+    started: Instant,
+    procs: HashMap<u32, (Instant, RawProc)>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcSnapshot {
+    fn take() -> Self {
+        let started = Instant::now();
+        let mut procs = HashMap::new();
+        for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            if let Some(p) = parse_proc_stat(&stat) {
+                procs.insert(pid, (Instant::now(), p));
+            }
         }
-        let utime: u64 = fields[11].parse().unwrap_or(0);
-        let stime: u64 = fields[12].parse().unwrap_or(0);
-        let starttime: u64 = fields[19].parse().unwrap_or(0);
-        let rss_pages: i64 = fields[21].parse().unwrap_or(0);
-        let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
-        let elapsed = uptime - starttime as f64 / hertz.max(1.0);
-        let cpu_pct = if elapsed > 0.0 {
-            ((utime + stime) as f64 / hertz) / elapsed * 100.0
-        } else {
-            0.0
-        };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-        let rss_kb = (rss_pages.max(0) as u64) * page_size / 1024;
-        out.push(ProcStat {
-            pid,
-            name,
-            state: fields[0].to_string(),
-            cpu_pct,
-            mem_pct: rss_kb as f64 / total_kb as f64 * 100.0,
-            rss_kb,
-        });
+        Self { started, procs }
     }
-    out.sort_by(|a, b| {
+
+    /// CPU use of `pid` in this snapshot since `prev`, as a percent of one core.
+    fn cpu_pct(&self, prev: &Self, pid: u32, hertz: f64) -> f64 {
+        let Some((at, p)) = self.procs.get(&pid) else {
+            return 0.0;
+        };
+        let (since, ticks) = match prev.procs.get(&pid) {
+            // Same start time, so the same process and not a reused pid.
+            Some((t0, q)) if q.start_tick == p.start_tick => {
+                (*t0, p.cpu_ticks.saturating_sub(q.cpu_ticks))
+            }
+            // Started after the previous pass: all of its CPU time is new.
+            _ => (prev.started, p.cpu_ticks),
+        };
+        let secs = at.duration_since(since).as_secs_f64();
+        if secs <= 0.0 {
+            return 0.0;
+        }
+        ticks as f64 / hertz / secs * 100.0
+    }
+}
+
+/// Ranks processes by the CPU they used between two calls.
+#[cfg(target_os = "linux")]
+pub struct ProcSampler {
+    prev: Option<ProcSnapshot>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcSampler {
+    pub fn new() -> Self {
+        Self { prev: None }
+    }
+
+    /// Top `n` since the previous sample. None on the first call, or if less
+    /// than `MIN_CPU_WINDOW` has passed (the earlier baseline is kept).
+    pub fn sample(&mut self, n: usize) -> Option<Vec<ProcStat>> {
+        if let Some(prev) = &self.prev {
+            if prev.started.elapsed() < MIN_CPU_WINDOW {
+                return None;
+            }
+        }
+        let cur = ProcSnapshot::take();
+        let prev = self.prev.replace(cur)?;
+        let cur = self.prev.as_ref()?;
+        let hertz = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64).max(1.0);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let total_kb = parse_meminfo()
+            .ok()
+            .and_then(|m| m.get("MemTotal").copied())
+            .unwrap_or(1);
+        let out = cur
+            .procs
+            .iter()
+            .map(|(pid, (_, p))| {
+                let rss_kb = p.rss_pages * page_size / 1024;
+                ProcStat {
+                    pid: *pid,
+                    name: p.name.clone(),
+                    state: p.state.clone(),
+                    cpu_pct: cur.cpu_pct(&prev, *pid, hertz),
+                    mem_pct: rss_kb as f64 / total_kb as f64 * 100.0,
+                    rss_kb,
+                }
+            })
+            .collect();
+        Some(top_by_cpu(out, n))
+    }
+}
+
+fn top_by_cpu(mut procs: Vec<ProcStat>, n: usize) -> Vec<ProcStat> {
+    procs.sort_by(|a, b| {
         b.cpu_pct
             .partial_cmp(&a.cpu_pct)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.rss_kb.cmp(&a.rss_kb))
     });
-    out.truncate(n);
-    Ok(out)
+    procs.truncate(n);
+    procs
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -462,53 +551,18 @@ pub struct IoStat {
     pub write_bytes: u64,
 }
 
-#[cfg(target_os = "linux")]
+/// Since-boot totals per whole disk, busiest first. Empty off Linux.
 pub fn disk_io() -> Vec<IoStat> {
-    let mut out = Vec::new();
-    if let Ok(data) = fs::read_to_string("/proc/diskstats") {
-        for line in data.lines() {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 14 {
-                continue;
-            }
-            let name = f[2];
-            if name.starts_with("loop") || name.starts_with("ram") {
-                continue;
-            }
-            // Only whole devices: skip partitions (nvme0n1p1, sda1, loop1).
-            // A partition ends in a digit AND has a preceding 'p' (nvme) or
-            // is a bare number suffix on a letter base (sda1).
-            let is_part = {
-                let last_is_digit = name
-                    .chars()
-                    .last()
-                    .map(|c| c.is_ascii_digit())
-                    .unwrap_or(false);
-                let nvme_part = name.starts_with("nvme") && name.contains('p') && last_is_digit;
-                let sd_part = name.starts_with('s')
-                    && last_is_digit
-                    && name.len() >= 3
-                    && name
-                        .chars()
-                        .nth(name.len() - 2)
-                        .map(|c| c.is_ascii_alphabetic())
-                        .unwrap_or(false);
-                nvme_part || sd_part
-            };
-            if is_part {
-                continue;
-            }
-            let rd_sectors: u64 = f[3].parse().unwrap_or(0);
-            let wr_sectors: u64 = f[6].parse().unwrap_or(0);
-            out.push(IoStat {
-                device: name.to_string(),
-                reads: f[1].parse().unwrap_or(0),
-                writes: f[4].parse().unwrap_or(0),
-                read_bytes: rd_sectors * 512,
-                write_bytes: wr_sectors * 512,
-            });
-        }
-    }
+    let mut out: Vec<IoStat> = crate::io::counters()
+        .into_iter()
+        .map(|(device, c)| IoStat {
+            device,
+            reads: c.reads,
+            writes: c.writes,
+            read_bytes: c.read_sectors * crate::io::SECTOR_BYTES,
+            write_bytes: c.write_sectors * crate::io::SECTOR_BYTES,
+        })
+        .collect();
     out.sort_by_key(|d| std::cmp::Reverse(d.read_bytes + d.write_bytes));
     out
 }
@@ -568,38 +622,48 @@ impl SystemInfo {
     }
 }
 
+/// macOS / Windows: sysinfo keeps the previous reading itself.
 #[cfg(not(target_os = "linux"))]
-pub fn top_processes(n: usize) -> Result<Vec<ProcStat>> {
-    let mut sys = sysinfo::System::new_all();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let mut out: Vec<ProcStat> = sys
-        .processes()
-        .values()
-        .map(|p| ProcStat {
-            pid: p.pid().as_u32(),
-            name: p.name().to_string_lossy().into_owned(),
-            cpu_pct: p.cpu_usage() as f64,
-            mem_pct: if sys.total_memory() > 0 {
-                p.memory() as f64 / sys.total_memory() as f64 * 100.0
-            } else {
-                0.0
-            },
-            rss_kb: p.memory() / 1024,
-            state: "R".into(),
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        b.cpu_pct
-            .partial_cmp(&a.cpu_pct)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out.truncate(n);
-    Ok(out)
+pub struct ProcSampler {
+    sys: sysinfo::System,
+    last: Option<Instant>,
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn disk_io() -> Vec<IoStat> {
-    Vec::new()
+impl ProcSampler {
+    pub fn new() -> Self {
+        Self {
+            sys: sysinfo::System::new(),
+            last: None,
+        }
+    }
+
+    /// Top `n` since the previous sample. None on the first call, or if less
+    /// than `MIN_CPU_WINDOW` has passed (the earlier baseline is kept).
+    pub fn sample(&mut self, n: usize) -> Option<Vec<ProcStat>> {
+        if self.last.is_some_and(|t| t.elapsed() < MIN_CPU_WINDOW) {
+            return None;
+        }
+        self.sys.refresh_memory();
+        self.sys
+            .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        self.last.replace(Instant::now())?;
+        let total = self.sys.total_memory().max(1) as f64;
+        let out = self
+            .sys
+            .processes()
+            .values()
+            .map(|p| ProcStat {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                cpu_pct: p.cpu_usage() as f64,
+                mem_pct: p.memory() as f64 / total * 100.0,
+                rss_kb: p.memory() / 1024,
+                state: "R".into(),
+            })
+            .collect();
+        Some(top_by_cpu(out, n))
+    }
 }
 
 pub fn fmt_uptime(secs: u64) -> String {
@@ -641,6 +705,67 @@ mod tests {
             "self pid {} not parsed",
             std::process::id()
         );
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn proc_stat_parses_awkward_names() {
+        let p = parse_proc_stat(
+            "42 (a) b (c) S 1 2 3 4 5 6 7 8 9 10 300 45 13 14 15 16 17 18 777 20 88 22 23",
+        )
+        .unwrap();
+        assert_eq!(
+            p,
+            RawProc {
+                name: "a) b (c".into(),
+                state: "S".into(),
+                cpu_ticks: 345,
+                start_tick: 777,
+                rss_pages: 88,
+            }
+        );
+        assert!(parse_proc_stat("").is_none());
+        assert!(parse_proc_stat("42 (x)").is_none());
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn cpu_pct_measures_the_window_not_the_lifetime() {
+        let t0 = Instant::now();
+        let snap = |ms: u64, procs: &[(u32, u64, u64)]| {
+            let at = t0 + Duration::from_millis(ms);
+            ProcSnapshot {
+                started: at,
+                procs: procs
+                    .iter()
+                    .map(|&(pid, start_tick, cpu_ticks)| {
+                        let raw = RawProc {
+                            name: String::new(),
+                            state: String::new(),
+                            cpu_ticks,
+                            start_tick,
+                            rss_pages: 0,
+                        };
+                        (pid, (at, raw))
+                    })
+                    .collect(),
+            }
+        };
+        let prev = snap(0, &[(1, 5, 90_000), (2, 5, 100), (3, 5, 9_000)]);
+        let cur = snap(
+            2000,
+            &[(1, 5, 90_000), (2, 5, 400), (3, 9, 50), (4, 9, 200)],
+        );
+        let pct = |pid| cur.cpu_pct(&prev, pid, 100.0);
+        assert_eq!(pct(1), 0.0, "idle now, however much it used before");
+        assert_eq!(pct(2), 150.0, "1.5 cores");
+        assert_eq!(pct(3), 25.0, "pid reused by a new process");
+        assert_eq!(pct(4), 100.0, "started inside the window");
+        assert_eq!(pct(99), 0.0);
+    }
+    #[test]
+    fn sampler_needs_a_baseline() {
+        let mut s = ProcSampler::new();
+        assert!(s.sample(5).is_none());
+        assert!(s.sample(5).is_none(), "window too short");
     }
     #[test]
     fn fmt_uptime_cases() {

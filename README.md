@@ -37,7 +37,7 @@ nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 | `nodewatch writers [mount]` | Processes with open files — find what's growing a drive |
 | `nodewatch prune` | Safe cleanup candidates (dry-run by default) |
 | `nodewatch prune --apply` | Delete the allowlist only (never source, `.git`, or `node_modules`) |
-| `nodewatch smart` | SMART health via `smartctl -H -j` (needs root for most drives) |
+| `nodewatch smart` | SMART health, temperature and hours (plus wear on NVMe) via `smartctl` (needs root for most drives) |
 | `nodewatch doctor` | Threshold alerts: disk/inode/temp/swap/load/wear. Exit 2 on crit, 1 on warn |
 | `nodewatch io` | Live read/write KiB/s per device (1s sample) |
 | `nodewatch history` | Growth since previous snapshot |
@@ -47,7 +47,8 @@ Most commands accept `--json` (`status`, `sys`, `smart`, `doctor`, `io`).
 
 ### TUI command palette
 
-Inside `watch`, press `:` and run any subcommand without leaving the dashboard:
+Inside `watch`, press `:` and run any subcommand without leaving the dashboard
+(`:prune --apply` lists what it would delete and waits for you to type `yes`):
 
 ```
 :status   :sys   :scan /mnt/ssd256   :writers   :prune --apply   :doctor   :io   :history   :help
@@ -57,7 +58,7 @@ Inside `watch`, press `:` and run any subcommand without leaving the dashboard:
 
 Allowlist-only, never touches source, `.git`, or `node_modules`:
 
-1. Stale `/tmp/.tmp*` dirs older than 24 h (agent leftovers).
+1. `/tmp/.tmp*` dirs in which nothing changed for 24 h (agent leftovers).
 2. `go clean -cache` (regenerable Go build cache).
 3. `docker builder prune -f` (build cache only — no images/volumes).
 
@@ -89,6 +90,6 @@ git tag v0.2.0 && git push --tags
 ## Tests
 
 ```sh
-cargo test --release   # 23 tests
+cargo test --release   # 43 tests
 cargo clippy --all-targets -- -D warnings
 ```

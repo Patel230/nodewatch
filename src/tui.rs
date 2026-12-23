@@ -15,11 +15,17 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph},
     Frame, Terminal,
 };
+use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::disk::{human, Stats};
+use crate::prune::Candidate;
 use crate::render::gauge_line;
+use crate::system::ProcSampler;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -28,45 +34,99 @@ enum Tab {
     Procs,
 }
 
+type TopDirs = Vec<(String, u64)>; // (path, bytes)
+
+/// How long a finished walk stays current before the timer repeats it. A walk
+/// can take minutes and read a whole drive's metadata; `r` forces one.
+const SCAN_TTL: Duration = Duration::from_secs(300);
+
+/// A top-dirs walk running in the background. Dropping it stops the walk.
+struct DirScan {
+    mount: String,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<Result<TopDirs, String>>,
+}
+
+impl DirScan {
+    fn start(mount: String) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (root, stop) = (mount.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let _ = match crate::disk::top_dirs_cancellable(&root, 12, &stop) {
+                Ok(Some(d)) => tx.send(Ok(d.into_iter().map(|x| (x.path, x.bytes)).collect())),
+                Ok(None) => return, // cancelled, nobody is listening
+                Err(e) => tx.send(Err(format!("{e:#}"))),
+            };
+        });
+        Self {
+            mount,
+            started: Instant::now(),
+            cancel,
+            rx,
+        }
+    }
+}
+
+impl Drop for DirScan {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The last finished walk of one mount.
+struct ScanResult {
+    at: Instant,
+    dirs: Result<TopDirs, String>,
+}
+
 struct App {
     stats: Vec<Stats>,
-    top: Vec<(String, u64)>, // (path, bytes) for selected drive
     selected: usize,
     interval: Duration,
     last: Instant,
     message: String,
-    top_rx: Option<std::sync::mpsc::Receiver<Vec<(String, u64)>>>,
+    scan: Option<DirScan>, // at most one walk at a time
+    scanned: HashMap<String, ScanResult>,
     tab: Tab,
     sys: Option<crate::system::SystemInfo>,
-    procs: Vec<crate::system::ProcStat>,
+    sampler: ProcSampler,
+    procs: Option<Vec<crate::system::ProcStat>>, // None until measured
     ios: Vec<crate::system::IoStat>,
     cmd_line: String,
     cmd_output: Vec<String>,
     cmd_focus: bool,
+    /// Listed by `:prune --apply` and waiting for a typed "yes".
+    pending_prune: Option<Vec<Candidate>>,
+    /// Confirmed; deleted once the screen says so.
+    deleting: Option<Vec<Candidate>>,
 }
 
 impl App {
     fn new(interval: u64) -> Self {
         Self {
             stats: Vec::new(),
-            top: Vec::new(),
             selected: 0,
             interval: Duration::from_secs(interval.max(1)),
             last: Instant::now(),
             message: String::new(),
-            top_rx: None,
+            scan: None,
+            scanned: HashMap::new(),
             tab: Tab::Disks,
             sys: None,
-            procs: Vec::new(),
+            sampler: ProcSampler::new(),
+            procs: None,
             ios: Vec::new(),
             cmd_line: String::new(),
             cmd_output: Vec::new(),
             cmd_focus: false,
+            pending_prune: None,
+            deleting: None,
         }
     }
 
-    /// Refresh drive stats synchronously (fast: statvfs only) and kick off
-    /// the slow top-dirs walk in the background.
+    /// Refresh the fast readings, and start a top-dirs walk if one is due.
     fn refresh(&mut self) {
         self.stats = crate::disk::all_stats().unwrap_or_default();
         if self.selected >= self.stats.len() {
@@ -74,17 +134,41 @@ impl App {
         }
         self.last = Instant::now();
         self.sys = crate::system::SystemInfo::load_all().ok();
-        self.procs = crate::system::top_processes(20).unwrap_or_default();
-        self.ios = crate::system::disk_io();
-        if let Some(st) = self.stats.get(self.selected).cloned() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.top_rx = Some(rx);
-            std::thread::spawn(move || {
-                if let Ok(d) = crate::disk::top_dirs(&st.mount.mountpoint, 12) {
-                    let _ = tx.send(d.into_iter().map(|x| (x.path, x.bytes)).collect());
-                }
-            });
+        if let Some(procs) = self.sampler.sample(20) {
+            self.procs = Some(procs);
         }
+        self.ios = crate::system::disk_io();
+        self.ensure_scan(false);
+    }
+
+    fn selected_mount(&self) -> Option<&str> {
+        self.stats
+            .get(self.selected)
+            .map(|st| st.mount.mountpoint.as_str())
+    }
+
+    /// Make sure the selected drive's top dirs are current or being walked.
+    /// Never starts a second walk of a drive that is already being walked, and
+    /// stops the walk of a drive that is no longer selected.
+    fn ensure_scan(&mut self, force: bool) {
+        if self.tab != Tab::Disks {
+            return;
+        }
+        let Some(mount) = self.selected_mount().map(str::to_string) else {
+            return;
+        };
+        if self.scan.as_ref().is_some_and(|s| s.mount == mount) {
+            return;
+        }
+        let fresh = self
+            .scanned
+            .get(&mount)
+            .is_some_and(|r| r.at.elapsed() < SCAN_TTL);
+        self.scan = if fresh && !force {
+            None
+        } else {
+            Some(DirScan::start(mount))
+        };
     }
 
     fn run_command(&mut self, input: &str) {
@@ -94,10 +178,15 @@ impl App {
             None => (input, ""),
         };
         let args: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+        self.cmd_line.clear();
+        self.cmd_focus = false;
         match name {
             "q" | "quit" => { /* handled by caller */ }
             "clear" => {
                 self.cmd_output.clear();
+            }
+            "prune" if args.iter().any(|a| a == "--apply") => {
+                self.ask_prune(crate::prune::candidates());
             }
             _ => match crate::commands::run(name, &args) {
                 Ok(text) => {
@@ -108,17 +197,53 @@ impl App {
                 Err(e) => self.cmd_output = vec![format!("$ {input}"), format!("error: {e:#}")],
             },
         }
-        self.cmd_line.clear();
-        self.cmd_focus = false;
     }
 
-    fn poll_top(&mut self) {
-        if let Some(rx) = &self.top_rx {
-            if let Ok(top) = rx.try_recv() {
-                self.top = top;
-                self.top_rx = None;
-            }
+    /// Show what would be deleted and wait for an answer.
+    fn ask_prune(&mut self, cands: Vec<Candidate>) {
+        self.set_output(&crate::commands::prune_list_text(&cands));
+        if !cands.is_empty() {
+            self.pending_prune = Some(cands);
+            self.cmd_focus = true;
         }
+    }
+
+    /// Delete the listed candidates only if the answer is exactly "yes".
+    fn answer_prune(&mut self, cands: Vec<Candidate>, answer: &str) {
+        self.cmd_line.clear();
+        self.cmd_focus = false;
+        if answer.trim() == "yes" {
+            self.set_output(&format!("deleting {} items…", cands.len()));
+            self.deleting = Some(cands);
+        } else {
+            self.set_output("prune cancelled — nothing deleted");
+        }
+    }
+
+    /// Carry out a confirmed prune. Blocks until done; true if it ran.
+    fn run_delete(&mut self) -> bool {
+        let Some(cands) = self.deleting.take() else {
+            return false;
+        };
+        self.set_output(&crate::commands::prune_apply_text(&cands));
+        true
+    }
+
+    fn set_output(&mut self, text: &str) {
+        self.cmd_output = text.lines().map(|l| l.to_string()).collect();
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        let dirs = match scan.rx.try_recv() {
+            Ok(dirs) => dirs,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("scan stopped unexpectedly".into()),
+        };
+        let at = Instant::now();
+        self.scanned
+            .insert(scan.mount.clone(), ScanResult { at, dirs });
+        self.scan = None;
     }
 }
 
@@ -138,8 +263,17 @@ pub fn run(interval: u64) -> Result<()> {
 
 fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     loop {
-        app.poll_top();
+        app.poll_scan();
         term.draw(|f| draw(f, app))?;
+        if app.run_delete() {
+            // Keys pressed meanwhile were not meant for the normal screen,
+            // where Esc quits.
+            while event::poll(Duration::ZERO)? {
+                event::read()?;
+            }
+            app.refresh();
+            continue;
+        }
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(k) = event::read()? {
                 if k.kind == KeyEventKind::Release {
@@ -148,11 +282,18 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                 if app.cmd_focus {
                     match k.code {
                         KeyCode::Esc => {
+                            if let Some(cands) = app.pending_prune.take() {
+                                app.answer_prune(cands, "");
+                            }
                             app.cmd_focus = false;
                             app.cmd_line.clear();
                         }
                         KeyCode::Enter => {
                             let input = app.cmd_line.clone();
+                            if let Some(cands) = app.pending_prune.take() {
+                                app.answer_prune(cands, &input);
+                                continue;
+                            }
                             // ':' was consumed to enter command mode, so the
                             // line itself never contains the leading colon.
                             if input.trim() == "q" || input.trim() == "quit" {
@@ -178,6 +319,7 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
                     }
                     KeyCode::Char('r') => {
                         app.refresh();
+                        app.ensure_scan(true);
                         app.message = "refreshed".into();
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
@@ -230,7 +372,15 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
 fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
     let show_output = !app.cmd_output.is_empty() || app.cmd_focus;
-    let constraints: Vec<Constraint> = if show_output {
+    let constraints: Vec<Constraint> = if app.pending_prune.is_some() {
+        // Give the list being confirmed as much room as possible.
+        vec![
+            Constraint::Length(1),
+            Constraint::Percentage(20),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ]
+    } else if show_output {
         vec![
             Constraint::Length(1),
             Constraint::Percentage(35),
@@ -278,8 +428,18 @@ fn draw(f: &mut Frame, app: &App) {
             .iter()
             .map(|l| ListItem::new(l.clone()))
             .collect();
+        let hidden = items
+            .len()
+            .saturating_sub(chunks[2].height.saturating_sub(2) as usize);
+        let title = match (&app.pending_prune, hidden) {
+            (None, _) => " output ".to_string(),
+            (Some(_), 0) => " delete these? ".to_string(),
+            (Some(_), n) => {
+                format!(" delete these? ({n} more not shown — `nodewatch prune` lists all) ")
+            }
+        };
         f.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(" output ")),
+            List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
             chunks[2],
         );
     } else {
@@ -290,7 +450,14 @@ fn draw(f: &mut Frame, app: &App) {
         }
     }
 
-    let footer = if app.cmd_focus {
+    let footer = if app.deleting.is_some() {
+        "deleting… this can take minutes and cannot be cancelled".to_string()
+    } else if app.pending_prune.is_some() {
+        format!(
+            "type yes + Enter to DELETE, Esc to cancel: {}",
+            app.cmd_line
+        )
+    } else if app.cmd_focus {
         format!(":{}", app.cmd_line)
     } else {
         format!(
@@ -331,15 +498,26 @@ fn draw_disks(f: &mut Frame, app: &App, top_area: Rect, bottom_area: Option<Rect
     );
 
     // Top dirs for selected drive
-    let items: Vec<ListItem> = app
-        .top
-        .iter()
-        .map(|(p, b)| ListItem::new(format!("{:>10}  {p}", human(*b))))
-        .collect();
-    let title = match app.stats.get(app.selected) {
-        Some(st) => format!(" top dirs — {} ", st.mount.mountpoint),
-        None => " top dirs ".to_string(),
+    let mount = app.selected_mount();
+    let result = mount.and_then(|m| app.scanned.get(m));
+    let scan = app
+        .scan
+        .as_ref()
+        .filter(|s| Some(s.mount.as_str()) == mount);
+    let items: Vec<ListItem> = match result.map(|r| &r.dirs) {
+        Some(Ok(dirs)) => dirs
+            .iter()
+            .map(|(p, b)| ListItem::new(format!("{:>10}  {p}", human(*b))))
+            .collect(),
+        Some(Err(e)) => vec![ListItem::new(format!("scan failed: {e}"))],
+        None => Vec::new(),
     };
+    let status = match (scan, result) {
+        (Some(s), _) => format!("(scanning… {}s) ", s.started.elapsed().as_secs()),
+        (None, Some(r)) => format!("(scanned {}s ago) ", r.at.elapsed().as_secs()),
+        (None, None) => String::new(),
+    };
+    let title = format!(" top dirs — {} {status}", mount.unwrap_or("no drive"));
     if let Some(bottom_area) = bottom_area {
         f.render_widget(
             List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
@@ -423,9 +601,14 @@ fn draw_system(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_procs(f: &mut Frame, app: &App, top_area: Rect, _bottom: Rect) {
+    let title = match app.procs {
+        Some(_) => " top processes (CPU now, 100% = one core) ",
+        None => " top processes (measuring…) ",
+    };
     let items: Vec<ListItem> = app
         .procs
         .iter()
+        .flatten()
         .map(|p| {
             ListItem::new(format!(
                 "{:>7}  {:>6.1}% cpu  {:>5.1}% mem  {:>8}  {:<28} [{}]",
@@ -439,11 +622,117 @@ fn draw_procs(f: &mut Frame, app: &App, top_area: Rect, _bottom: Rect) {
         })
         .collect();
     f.render_widget(
-        List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" top processes (by lifetime CPU) "),
-        ),
+        List::new(items).block(Block::default().borders(Borders::ALL).title(title)),
         top_area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::Mount;
+    use crate::prune::Action;
+
+    fn app_with_drives(mounts: &[&str]) -> App {
+        let mut app = App::new(3);
+        app.stats = mounts
+            .iter()
+            .map(|m| Stats {
+                mount: Mount {
+                    device: "/dev/x".into(),
+                    mountpoint: m.to_string(),
+                    fstype: "ext4".into(),
+                    options: String::new(),
+                },
+                size: 100,
+                used: 10,
+                avail: 90,
+                inodes: 0,
+                inodes_used: 0,
+            })
+            .collect();
+        app
+    }
+
+    /// A walk that only finishes when the test sends its result.
+    fn slow_scan(mount: &str) -> (std::sync::mpsc::Sender<Result<TopDirs, String>>, DirScan) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scan = DirScan {
+            mount: mount.into(),
+            started: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx,
+        };
+        (tx, scan)
+    }
+
+    #[test]
+    fn slow_walk_survives_refreshes_and_is_shown() {
+        let mut app = app_with_drives(&["/nodewatch-test-a"]);
+        let (tx, scan) = slow_scan("/nodewatch-test-a");
+        let cancel = scan.cancel.clone();
+        app.scan = Some(scan);
+        for force in [false, true, false] {
+            app.ensure_scan(force);
+            app.poll_scan();
+        }
+        assert!(!cancel.load(Ordering::Relaxed), "walk was restarted");
+        tx.send(Ok(vec![("/nodewatch-test-a/d".into(), 7)]))
+            .expect("result was thrown away");
+        app.poll_scan();
+        let shown = &app.scanned["/nodewatch-test-a"].dirs;
+        assert_eq!(shown, &Ok(vec![("/nodewatch-test-a/d".into(), 7)]));
+        // Fresh result: the timer must not start another walk.
+        app.ensure_scan(false);
+        assert!(app.scan.is_none());
+    }
+
+    #[test]
+    fn changing_drive_stops_the_old_walk() {
+        let mut app = app_with_drives(&["/nodewatch-test-a", "/nodewatch-test-b"]);
+        let (_tx, scan) = slow_scan("/nodewatch-test-a");
+        let cancel = scan.cancel.clone();
+        app.scan = Some(scan);
+        app.selected = 1;
+        app.ensure_scan(false);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert_eq!(app.scan.as_ref().unwrap().mount, "/nodewatch-test-b");
+    }
+
+    #[test]
+    fn no_walk_outside_the_disks_tab() {
+        let mut app = app_with_drives(&["/nodewatch-test-a"]);
+        app.tab = Tab::Procs;
+        app.ensure_scan(true);
+        assert!(app.scan.is_none());
+    }
+
+    #[test]
+    fn prune_deletes_only_after_yes() {
+        let dir = std::env::temp_dir().join(format!("nodewatch-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cands = vec![Candidate {
+            action: Action::StaleTmp {
+                max_age: Duration::ZERO,
+            },
+            path: dir.to_string_lossy().into_owned(),
+            bytes: 0,
+            desc: "test".into(),
+        }];
+        let mut app = App::new(3);
+        for answer in ["", "y", "no", "YES please"] {
+            app.ask_prune(cands.clone());
+            assert!(app.cmd_focus && app.cmd_output.iter().any(|l| l.contains("stale-tmp")));
+            let pending = app.pending_prune.take().expect("must wait for an answer");
+            app.answer_prune(pending, answer);
+            assert!(!app.run_delete());
+            assert!(dir.exists(), "deleted after answering {answer:?}");
+        }
+        app.ask_prune(cands);
+        let pending = app.pending_prune.take().unwrap();
+        app.answer_prune(pending, "yes");
+        assert!(dir.exists(), "the screen must say so first");
+        assert!(app.run_delete());
+        assert!(!dir.exists());
+    }
 }
