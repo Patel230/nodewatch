@@ -79,16 +79,19 @@ fn rates(
         return Vec::new();
     }
     let kib = |sectors: u64| (sectors * SECTOR_BYTES) as f64 / 1024.0 / secs;
+    // A counter that went backwards reset (device replaced); use the
+    // current value as the delta rather than hiding it as zero.
+    let delta = |a: u64, b: u64| if a >= b { a - b } else { a };
     let mut out: Vec<Rate> = after
         .iter()
         .filter_map(|(dev, a)| {
             let b = before.get(dev)?;
             Some(Rate {
                 device: dev.clone(),
-                read_kbs: kib(a.read_sectors.saturating_sub(b.read_sectors)),
-                write_kbs: kib(a.write_sectors.saturating_sub(b.write_sectors)),
-                reads_per_sec: a.reads.saturating_sub(b.reads) as f64 / secs,
-                writes_per_sec: a.writes.saturating_sub(b.writes) as f64 / secs,
+                read_kbs: kib(delta(a.read_sectors, b.read_sectors)),
+                write_kbs: kib(delta(a.write_sectors, b.write_sectors)),
+                reads_per_sec: delta(a.reads, b.reads) as f64 / secs,
+                writes_per_sec: delta(a.writes, b.writes) as f64 / secs,
             })
         })
         .collect();

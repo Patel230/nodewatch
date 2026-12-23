@@ -54,7 +54,13 @@ fn main() -> ExitCode {
             if let Some(w) = &out.warning {
                 note(&format!("nodewatch: {w}"));
             }
-            let text = if json { to_text(&out) } else { out.text };
+            // Completions and watch are not JSON-shaped; wrapping them
+            // would break shell installation and the TUI exit.
+            let text = if json && !out.raw {
+                to_text(&out)
+            } else {
+                out.text
+            };
             emit(&text);
             let interrupted = stop::requested();
             ExitCode::from(if interrupted { 130 } else { out.exit })
@@ -114,6 +120,7 @@ fn text_only(text: String) -> Output {
         text,
         exit: 0,
         warning: None,
+        raw: false,
     }
 }
 
@@ -125,7 +132,9 @@ fn run(cli: Cli) -> Result<Output, Failure> {
                     .hint("for one answer instead, run: nodewatch report"));
             }
             tui::run(interval)?;
-            Ok(text_only(String::new()))
+            let mut out = text_only(String::new());
+            out.raw = true;
+            Ok(out)
         }
         Cmd::Mcp { allow_prune } => {
             if std::io::stdin().is_terminal() {
@@ -140,7 +149,15 @@ fn run(cli: Cli) -> Result<Output, Failure> {
         Cmd::Completions { shell } => {
             let mut buf = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "nodewatch", &mut buf);
-            Ok(text_only(String::from_utf8_lossy(&buf).into_owned()))
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            // Never JSON-wrapped: the caller installs these bytes.
+            Ok(Output {
+                text,
+                json: serde_json::json!({ "text": "" }),
+                exit: 0,
+                warning: None,
+                raw: true,
+            })
         }
         Cmd::Prune {
             apply: true,

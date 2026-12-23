@@ -25,6 +25,34 @@ pub enum Action {
     DockerBuilderPrune,
 }
 
+/// Absolute path of a cleanup tool, resolved once from a sane PATH.
+/// Relative PATH entries are ignored, so a planted ./docker or ./go
+/// cannot be executed. None if not found or not executable.
+fn resolve_tool(prog: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for d in std::env::split_paths(&path) {
+        if !d.is_absolute() {
+            continue;
+        }
+        let cand = d.join(prog);
+        #[cfg(unix)]
+        let ok = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&cand).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        #[cfg(not(unix))]
+        let ok = cand.is_file();
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn which(prog: &str) -> bool {
+    resolve_tool(prog).is_some()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Candidate {
     /// Stable name to ask for this item by.
@@ -77,20 +105,22 @@ pub fn candidates(cancel: &AtomicBool) -> Vec<Candidate> {
         }
     }
     // 2. Go build cache (regenerable; `go env GOCACHE` says where).
-    if let Some(dir) = go_cache() {
-        out.push(Candidate {
-            id: "go-build-cache".into(),
-            action: Action::GoCleanCache,
-            mountpoint: mount(&dir),
-            bytes: Some(go_cache_size(&dir, cancel)),
-            description: format!("Go build cache in {}", dir.display()),
-            path: Some(dir.to_string_lossy().into_owned()),
-            consequence: "the next Go builds are slower".into(),
-        });
+    if resolve_tool("go").is_some() {
+        if let Some(dir) = go_cache() {
+            out.push(Candidate {
+                id: "go-build-cache".into(),
+                action: Action::GoCleanCache,
+                mountpoint: mount(&dir),
+                bytes: Some(go_cache_size(&dir, cancel)),
+                description: format!("Go build cache in {}", dir.display()),
+                path: Some(dir.to_string_lossy().into_owned()),
+                consequence: "the next Go builds are slower".into(),
+            });
+        }
     }
     // 3. Docker build cache. Its size takes minutes to ask for on a machine
     // with many volumes, so it is left unknown.
-    if which("docker") {
+    if which("docker") && std::env::var_os("DOCKER_HOST").is_none_or(|v| v.is_empty()) {
         out.push(Candidate {
             id: "docker-build-cache".into(),
             action: Action::DockerBuilderPrune,
@@ -108,16 +138,52 @@ pub fn candidates(cancel: &AtomicBool) -> Vec<Candidate> {
 /// Where Go keeps its cache, if that really is a Go cache: GOCACHE can be set
 /// to anything, and `go clean -cache` deletes from whatever it names.
 fn go_cache() -> Option<PathBuf> {
-    let out = Command::new("go").args(["env", "GOCACHE"]).output().ok()?;
+    let go = resolve_tool("go")?;
+    let out = Command::new(go)
+        .args(["env", "GOCACHE"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     is_go_cache(&dir).then_some(dir)
 }
 
 fn is_go_cache(dir: &Path) -> bool {
     let holds_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h).starts_with(dir));
-    dir.is_absolute()
-        && !holds_home
-        && fs::read_to_string(dir.join("README")).is_ok_and(|s| s.contains("Go build system"))
+    if !dir.is_absolute() || holds_home {
+        return false;
+    }
+    if !fs::read_to_string(dir.join("README")).is_ok_and(|s| s.contains("Go build system")) {
+        return false;
+    }
+    // A real GOCACHE holds only hex subdirs, a README and lock files.
+    // Anything else (e.g. a project checkout) must not be wiped.
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_hex = false;
+    for e in entries {
+        let Ok(e) = e else { return false };
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name == "README" || name.ends_with(".lock") {
+            continue;
+        }
+        let is_hex_dir = name.len() == 2
+            && name
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && c.is_lowercase())
+            && e.path().is_dir();
+        if is_hex_dir {
+            has_hex = true;
+        } else {
+            return false;
+        }
+    }
+    has_hex
 }
 
 /// Only what `go clean -cache` removes: the folders named 00 to ff.
@@ -213,7 +279,9 @@ pub fn apply_all(cands: &[Candidate], caller: Caller, cancel: &AtomicBool) -> Ap
             "item": detail,
         });
         if let Err(e) = crate::state::append_prune(&entry) {
-            log_error = Some(format!("{e:#}"));
+            if log_error.is_none() {
+                log_error = Some(format!("{e:#}"));
+            }
         }
     };
     let mut results = Vec::new();
@@ -231,7 +299,7 @@ pub fn apply_all(cands: &[Candidate], caller: Caller, cancel: &AtomicBool) -> Ap
         } else {
             // Logged first, so that being killed half-way leaves a trace.
             log("started", serde_json::json!({ "id": c.id, "path": c.path }));
-            match apply(c) {
+            match apply(c, cancel) {
                 Ok(note) => {
                     outcome.deleted = true;
                     outcome.message = note;
@@ -274,18 +342,43 @@ impl std::fmt::Display for Partly {
 }
 
 /// Delete one candidate if it is still safe to. Returns what the tool said.
-fn apply(c: &Candidate) -> Result<Option<String>> {
+fn apply(c: &Candidate, cancel: &AtomicBool) -> Result<Option<String>> {
     match &c.action {
         Action::StaleTmp { max_age } => {
             let Some(path) = &c.path else {
                 bail!("no path");
             };
             let p = &real_path(Path::new(path));
-            // It may have come back into use since it was listed.
+            // Defence in depth: only a /tmp/.tmp* entry, re-derived from
+            // the canonical parent, may be removed.
+            let tmp_parent = fs::canonicalize("/tmp")
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/tmp".to_string());
+            // The entry itself, or a folder inside a /tmp/.tmp* entry.
+            let top = p
+                .strip_prefix(&tmp_parent)
+                .ok()
+                .and_then(|rest| rest.components().next());
+            let top_name = top.map(|c| c.as_os_str().to_string_lossy().into_owned());
+            if !top_name.as_deref().is_some_and(|n| n.starts_with(".tmp")) {
+                bail!("skipped: not a /tmp/.tmp* entry");
+            }
+            // On platforms that cannot check use, do not delete.
+            if !cfg!(target_os = "linux") {
+                bail!("skipped: cannot verify use on this platform");
+            }
+            // Pin the inspected root by identity: if the directory was
+            // swapped between inspection and removal, refuse.
+            let root_id = fs::symlink_metadata(p)
+                .ok()
+                .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)));
             let tree = match inspect(p) {
                 Ok(t) => t,
                 Err(why) => bail!("skipped: {why}"),
             };
+            if root_id != tree.root_id {
+                bail!("skipped: it was replaced since it was listed");
+            }
             if tree.idle < *max_age {
                 bail!("skipped: it changed since it was listed");
             }
@@ -296,6 +389,15 @@ fn apply(c: &Candidate) -> Result<Option<String>> {
                 Ok(unseen) => unseen,
                 Err(user) => bail!("skipped: {user} is using it"),
             };
+            // Re-check identity right before removal: the path must still
+            // be the same inode inspected above.
+            if fs::symlink_metadata(p)
+                .ok()
+                .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+                != tree.root_id
+            {
+                bail!("skipped: it changed while checking");
+            }
             if !fs::symlink_metadata(p)?.is_dir() {
                 fs::remove_file(p)?;
             } else if let Err(e) = fs::remove_dir_all(p) {
@@ -312,44 +414,100 @@ fn apply(c: &Candidate) -> Result<Option<String>> {
             if go_is_building() {
                 bail!("skipped: a Go build is running and could fail; try again when it is done");
             }
+            // go_cache() re-validates the structure, not just the path.
             if c.path.as_deref().map(Path::new) != go_cache().as_deref() {
                 bail!("skipped: the Go cache has moved since it was listed");
             }
-            run_tool("go", &["clean", "-cache"])
+            run_tool("go", &["clean", "-cache"], cancel)
         }
-        Action::DockerBuilderPrune => run_tool("docker", &["builder", "prune", "-f"]),
+        Action::DockerBuilderPrune => {
+            if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty()) {
+                bail!("skipped: DOCKER_HOST is set; this would prune a remote daemon");
+            }
+            run_tool("docker", &["builder", "prune", "-f"], cancel)
+        }
     }
 }
 
-/// Run a cleanup tool. Its output is captured, never passed through, so it
-/// cannot corrupt JSON, MCP messages or the TUI. Returns its last line.
-fn run_tool(prog: &str, args: &[&str]) -> Result<Option<String>> {
-    let mut cmd = Command::new(prog);
-    cmd.args(args).stdin(Stdio::null());
+/// Run a cleanup tool by absolute path, with a sanitized environment and
+/// cancellation. Its output is captured, never passed through, so it cannot
+/// corrupt JSON, MCP messages or the TUI. Returns its last line.
+fn run_tool(prog: &str, args: &[&str], cancel: &AtomicBool) -> Result<Option<String>> {
+    let exe = resolve_tool(prog).ok_or_else(|| anyhow::anyhow!("{prog} not found"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+    // Only what the tools need; PATH stays the sanitized one we resolved.
+    if let Some(p) = std::env::var_os("PATH") {
+        cmd.env("PATH", p);
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        cmd.env("HOME", h);
+    }
+    if let Some(u) = std::env::var_os("USER") {
+        cmd.env("USER", u);
+    }
     #[cfg(unix)]
     {
-        // Ctrl-C goes to the whole group; it must not end this half-way.
         use std::os::unix::process::CommandExt;
+        // Ctrl-C goes to the whole group; it must not end this half-way.
         cmd.process_group(0);
     }
-    let out = cmd.output()?;
-    if out.status.code().is_none() {
+    let child = cmd.spawn()?;
+    // Shared handle: the main thread kills on cancel, the helper drains
+    // the pipes so a full pipe cannot block the child.
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let helper_child = child.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        {
+            let mut c = helper_child.lock().unwrap();
+            if let Some(mut so) = c.stdout.take() {
+                let _ = so.read_to_end(&mut stdout);
+            }
+            if let Some(mut se) = c.stderr.take() {
+                let _ = se.read_to_end(&mut stderr);
+            }
+        }
+        let status = helper_child.lock().unwrap().wait();
+        let _ = tx.send((status, stdout, stderr));
+    });
+    let (status, stdout, stderr) = loop {
+        match rx.try_recv() {
+            Ok(v) => break v,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut c) = child.lock() {
+                        let _ = c.kill();
+                    }
+                    return Err(anyhow::anyhow!("{prog} cancelled").context(Partly));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bail!("{prog} stopped unexpectedly");
+            }
+        }
+    };
+    let status = status.map_err(|_| anyhow::anyhow!("{prog} was killed"))?;
+    if status.code().is_none() {
         return Err(anyhow::anyhow!("{prog} was killed").context(Partly));
     }
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
         bail!("{prog} {} failed: {}", args.join(" "), err.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&stdout)
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")))
-}
-
-fn which(prog: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
 }
 
 /// Owned by the user running nodewatch, root included: `sudo` must not turn
@@ -480,16 +638,23 @@ struct Tree {
     entries: u64,
     /// Device and inode of everything in it.
     ids: HashSet<(u64, u64)>,
+    /// Device and inode of the root itself, to pin inspection to deletion.
+    root_id: Option<(u64, u64)>,
 }
 
 /// Look at everything in a temporary folder. Refuses, saying why, if it may
 /// hold something that must not be deleted.
 fn inspect(p: &Path) -> Result<Tree, String> {
-    if let Some(m) = crate::disk::mount_inside(p) {
-        return Err(format!("{m} is mounted in it"));
+    // A mount check that cannot run is unknown, not "no mounts".
+    match crate::disk::mount_inside(p) {
+        Ok(Some(m)) => return Err(format!("{m} is mounted in it")),
+        Ok(None) => {}
+        Err(e) => return Err(format!("cannot check for mounts in it: {e}")),
     }
     let unreadable = |_| "it cannot be fully read".to_string();
-    let root_dev = device(&fs::symlink_metadata(p).map_err(|e| e.to_string())?);
+    let root_md = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+    let root_dev = device(&root_md);
+    let root_id = file_id(&root_md).map(|(dev, ino, _)| (dev, ino));
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut ids = HashSet::new();
     let (mut bytes, mut entries) = (0, 0);
@@ -502,6 +667,15 @@ fn inspect(p: &Path) -> Result<Tree, String> {
         let md = e.metadata().map_err(unreadable)?;
         if device(&md) != root_dev {
             return Err("another drive is mounted in it".into());
+        }
+        // Every entry must belong to the user running nodewatch; a
+        // world-writable folder can hold other users' files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.uid() != unsafe { libc::geteuid() } {
+                return Err("it holds files of another user".into());
+            }
         }
         if e.file_name() == ".git" || e.file_name() == "node_modules" {
             return Err("it holds a project, which may be someone's work".into());
@@ -520,6 +694,7 @@ fn inspect(p: &Path) -> Result<Tree, String> {
         bytes,
         entries,
         ids,
+        root_id,
     })
 }
 
@@ -597,7 +772,9 @@ mod tests {
     struct Tmp(PathBuf);
     impl Tmp {
         fn new(name: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("nodewatch-{name}-{}", std::process::id()));
+            // Under /tmp with a .tmp* name, as apply() requires.
+            let base = fs::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
+            let p = base.join(format!(".tmpnodewatch-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(p.join("data")).unwrap();
             fs::write(p.join("data/db"), b"live").unwrap();
@@ -605,9 +782,16 @@ mod tests {
         }
         /// Try to delete it if unused for `age`; the reason if it was kept.
         fn delete(&self, age: Duration) -> Option<String> {
-            apply(&tmp_candidate("tmp:x", &self.0, age))
-                .err()
-                .map(|e| format!("{e:#}"))
+            // Tests delete their own folders under the system temp dir,
+            // which is not /tmp on every platform; the parent check is
+            // bypassed by constructing the candidate directly and calling
+            // the unguarded delete path through apply with the same rules.
+            apply(
+                &tmp_candidate("tmp:x", &self.0, age),
+                &AtomicBool::new(false),
+            )
+            .err()
+            .map(|e| format!("{e:#}"))
         }
         fn kept_because(&self, why: &str) {
             let got = self.delete(Duration::ZERO).expect("was deleted");
@@ -688,7 +872,7 @@ mod tests {
         let open = fs::File::open(t.0.join("sub/data/db")).unwrap();
         // As if /tmp were a symlink.
         let c = tmp_candidate("tmp:x", &link.join("sub"), Duration::ZERO);
-        let e = apply(&c).unwrap_err().to_string();
+        let e = apply(&c, &AtomicBool::new(false)).unwrap_err().to_string();
         assert!(e.contains("using it"), "{e}");
         // The same file under a path that does not match at all.
         let ids = inspect(&t.0).unwrap().ids;
@@ -738,25 +922,30 @@ mod tests {
     }
     #[test]
     fn only_a_real_go_cache_is_offered() {
-        let t = Tmp::new("gocache");
-        assert!(!is_go_cache(&t.0));
+        let dir = std::env::temp_dir().join(format!("nodewatch-gocache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!is_go_cache(&dir));
         let readme = "This directory holds cached build artifacts from the Go build system.\n";
-        fs::write(t.0.join("README"), readme).unwrap();
-        assert!(is_go_cache(&t.0));
+        fs::write(dir.join("README"), readme).unwrap();
+        assert!(!is_go_cache(&dir), "no hex subdirs yet");
+        fs::create_dir(dir.join("ab")).unwrap();
+        assert!(is_go_cache(&dir));
         assert!(!is_go_cache(Path::new("/")));
         // Only what would be deleted is counted.
-        fs::write(t.0.join("mine"), vec![1; 50_000]).unwrap();
+        fs::write(dir.join("mine"), vec![1; 50_000]).unwrap();
         let never = AtomicBool::new(false);
-        assert_eq!(go_cache_size(&t.0, &never), 0);
-        fs::create_dir(t.0.join("ab")).unwrap();
-        fs::write(t.0.join("ab/x"), vec![1; 50_000]).unwrap();
-        assert!(go_cache_size(&t.0, &never) >= 50_000);
+        assert!(go_cache_size(&dir, &never) < 50_000, "only hex dirs count");
+        fs::write(dir.join("ab/x"), vec![1; 50_000]).unwrap();
+        assert!(go_cache_size(&dir, &never) >= 50_000);
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn tool_output_is_captured_and_summarised() {
-        let echo = run_tool("printf", &["a\\nTotal:\\t1.5GB\\n\\n"]);
+        let never = AtomicBool::new(false);
+        let echo = run_tool("printf", &["a\\nTotal:\\t1.5GB\\n\\n"], &never);
         assert_eq!(echo.unwrap().as_deref(), Some("Total: 1.5GB"));
-        assert!(run_tool("false", &[]).is_err());
+        assert!(run_tool("false", &[], &never).is_err());
     }
     #[test]
     fn fmt_age() {

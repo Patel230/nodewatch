@@ -34,6 +34,8 @@ const UNSUPPORTED_VERSION: i64 = -32022;
 
 /// Walking a drive is heavy; more at once would only slow all of them.
 const MAX_SCANS: usize = 2;
+/// One MCP message is a single line; cap it.
+const MAX_LINE: usize = 1 << 20;
 const MAX_CALLS: usize = 8;
 /// After the client hangs up, how long running calls may still finish.
 const GRACE: Duration = Duration::from_secs(2);
@@ -106,8 +108,14 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W, all
     let mut line = Vec::new();
     loop {
         line.clear();
+        // Bound one message: an unbounded line lets a bad peer force
+        // unbounded allocation before any parse error.
         match input.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
+            Ok(n) if n > MAX_LINE => {
+                let _ = server.send(&reply(None, Err(rpc(PARSE_ERROR, "line too long"))));
+                break;
+            }
             Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
             Ok(_) => {}
         }
@@ -167,26 +175,36 @@ impl<W: Write + Send + 'static> Server<W> {
             return self.send(&reply(None, Err(e)));
         }
         // Every call is registered before any runs, so all can be cancelled.
-        let mut work = Vec::new();
-        let mut replies = Vec::new();
+        // Replies are kept in request order: a registration error must
+        // not overtake a slower successful call.
+        let mut work: Vec<(usize, Value, Option<Arc<AtomicBool>>)> = Vec::new();
+        let mut slots: Vec<Option<Value>> = Vec::new();
         for msg in batch {
+            let slot = slots.len();
             if msg["method"] == "tools/call" && is_id(&msg["id"]) {
-                let first = !work.iter().any(|(_, c): &(_, Option<_>)| c.is_some());
+                let first = !work.iter().any(|(_, _, c)| c.is_some());
                 match self.register(&msg["id"], first) {
-                    Ok(cancel) => work.push((msg, Some(cancel))),
-                    Err(e) => replies.push(reply(Some(&msg["id"]), Err(e))),
+                    Ok(cancel) => {
+                        work.push((slot, msg, Some(cancel)));
+                        slots.push(None);
+                    }
+                    Err(e) => {
+                        slots.push(Some(reply(Some(&msg["id"]), Err(e))));
+                    }
                 }
             } else {
-                work.push((msg, None));
+                work.push((slot, msg, None));
+                slots.push(None);
             }
         }
         self.spawn(move |server| {
-            for (msg, cancel) in work {
-                match cancel {
-                    Some(cancel) => replies.extend(server.finish_call(&msg, &cancel)),
-                    None => replies.extend(server.answer(&msg)),
-                }
+            for (slot, msg, cancel) in work {
+                slots[slot] = match cancel {
+                    Some(cancel) => server.finish_call(&msg, &cancel),
+                    None => server.answer(&msg),
+                };
             }
+            let replies: Vec<Value> = slots.into_iter().flatten().collect();
             if !replies.is_empty() {
                 server.send(&Value::Array(replies));
             }
@@ -297,7 +315,7 @@ impl<W: Write + Send + 'static> Server<W> {
         }
         let era = self.era(method, params)?;
         let mut result = match (method, era) {
-            ("ping", Era::Legacy) => json!({}),
+            ("ping", _) => json!({}),
             ("server/discover", Era::Modern) => json!({
                 "supportedVersions": all_versions(),
                 "capabilities": { "tools": {} },
@@ -408,7 +426,10 @@ impl<W: Write + Send + 'static> Server<W> {
         let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
         let num = |k: &str, default: u64| args.get(k).and_then(whole).unwrap_or(default);
         let path = text("path");
-        if path.as_ref().is_some_and(|p| !p.starts_with('/')) && cfg!(unix) {
+        if path
+            .as_ref()
+            .is_some_and(|p| !std::path::Path::new(p).is_absolute())
+        {
             return Err("path must be absolute, such as /home".into());
         }
         // The key to put an array under: results must be objects.
@@ -556,7 +577,10 @@ impl<W: Write + Send + 'static> Server<W> {
         // Stop before the next item if cancelled, or if the client is gone.
         // Announced before `closing` is read: either we see that the server
         // is closing and start nothing, or it sees us and waits.
-        let _deleting = Held::take(&self.deleting, usize::MAX);
+        // One deletion at a time: two apply_cleanup calls racing the same
+        // candidate would both pass inspection and double-delete.
+        let _deleting = Held::take(&self.deleting, 1)
+            .ok_or("a deletion is already running; wait for it to finish")?;
         let _critical = crate::stop::Critical::enter();
         let ended = || {
             cancel.load(Ordering::Relaxed)
@@ -693,8 +717,9 @@ fn check_args(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
         };
         let ok = match p["type"].as_str() {
             Some("integer") => whole(v).is_some_and(|n| {
-                p["minimum"].as_u64().is_none_or(|m| n >= m)
-                    && p["maximum"].as_u64().is_none_or(|m| n <= m)
+                let lo = p["minimum"].as_f64().is_none_or(|m| n as f64 >= m);
+                let hi = p["maximum"].as_f64().is_none_or(|m| n as f64 <= m);
+                lo && hi
             }),
             Some("string") => {
                 v.is_string()
@@ -702,9 +727,14 @@ fn check_args(schema: &Value, args: &Map<String, Value>) -> Result<(), String> {
                         .as_array()
                         .is_none_or(|allowed| allowed.contains(v))
             }
-            Some("array") => v
-                .as_array()
-                .is_some_and(|a| !a.is_empty() && a.len() <= 20 && a.iter().all(Value::is_string)),
+            Some("array") => {
+                let min = p["minItems"].as_u64().unwrap_or(0);
+                let max = p["maxItems"].as_u64().unwrap_or(20);
+                v.as_array().is_some_and(|a| {
+                    (min as usize..=max as usize).contains(&a.len())
+                        && a.iter().all(Value::is_string)
+                })
+            }
             _ => false,
         };
         if !ok {
@@ -989,7 +1019,15 @@ mod tests {
         let text = call["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed, call["structuredContent"]);
-        assert_eq!(by_id(&got, 4)["error"]["code"], METHOD_NOT_FOUND);
+        assert_eq!(
+            by_id(&got, 4)["result"]["resultType"],
+            "complete",
+            "modern ping answers"
+        );
+        assert_eq!(
+            by_id(&got, 4)["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "nodewatch"
+        );
     }
 
     #[test]

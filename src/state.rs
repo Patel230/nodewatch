@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,9 +58,14 @@ pub fn state_dir() -> PathBuf {
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/state/nodewatch");
+        let home = PathBuf::from(&home);
+        // A relative or empty HOME must not put state in the cwd.
+        if home.is_absolute() {
+            return home.join(".local/state/nodewatch");
+        }
     }
-    PathBuf::from(".nodewatch-state")
+    // No absolute home known: stay in the system temp dir, per-user.
+    std::env::temp_dir().join(format!("nodewatch-{}", process_user()))
 }
 
 pub fn history_file() -> PathBuf {
@@ -72,18 +79,51 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Append one JSON line to a file in the state directory.
+#[cfg(unix)]
+fn process_user() -> String {
+    unsafe { libc::getuid() }.to_string()
+}
+#[cfg(not(unix))]
+fn process_user() -> String {
+    "user".to_string()
+}
+
+/// Append one JSON line to a file in the state directory, privately and
+/// durably: 0700 directory, 0600 file, one write, fsync.
 fn append(file: &str, line: &impl Serialize) -> Result<()> {
     let path = state_dir().join(file);
     let write = || -> Result<()> {
+        #[cfg(unix)]
         fs::create_dir_all(state_dir())?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(state_dir())?;
+        #[cfg(unix)]
+        {
+            let _ = fs::set_permissions(state_dir(), fs::Permissions::from_mode(0o700));
+        }
         let mut line = serde_json::to_string(line)?;
         line.push('\n');
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?
-            .write_all(line.as_bytes())?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&path)?;
+        #[cfg(unix)]
+        {
+            // An existing file keeps its old mode; tighten it.
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        // One write so a crash cannot leave a torn line the next append
+        // concatenates onto.
+        let mut written = 0;
+        while written < line.len() {
+            let n = f.write(&line.as_bytes()[written..])?;
+            if n == 0 {
+                break;
+            }
+            written += n;
+        }
+        f.sync_data().ok();
         Ok(())
     };
     write().with_context(|| format!("writing {}", path.display()))
@@ -110,6 +150,10 @@ pub fn load() -> Result<Vec<Snapshot>> {
         .filter_map(|line| serde_json::from_slice(line).ok())
         .collect();
     out.sort_by_key(|s| s.ts);
+    // Rotation: keep 90 days, or the last 10 000, whichever is fewer.
+    let cutoff = now_unix() - 90 * 86_400;
+    out.retain(|s| s.ts >= cutoff);
+    out.drain(..out.len().saturating_sub(10_000));
     Ok(out)
 }
 
