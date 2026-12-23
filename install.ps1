@@ -1,5 +1,5 @@
 # Install nodewatch from the latest GitHub Release (Windows x86_64).
-# Usage: irm https://raw.githubusercontent.com/Patel230/nodewatch/master/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/Patel230/nodewatch/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
 $zip = Join-Path $env:TEMP 'nodewatch-windows-x86_64.zip'
 Invoke-WebRequest -Uri 'https://github.com/Patel230/nodewatch/releases/latest/download/nodewatch-windows-x86_64.zip' -OutFile $zip

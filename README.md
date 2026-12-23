@@ -9,10 +9,10 @@ ratatui TUI, no shelling out for usage/inodes.
 
 ```sh
 # Linux (x86_64 / aarch64)
-curl -fsSL https://raw.githubusercontent.com/Patel230/nodewatch/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Patel230/nodewatch/main/install.sh | sh
 
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/Patel230/nodewatch/master/install.ps1 | iex
+irm https://raw.githubusercontent.com/Patel230/nodewatch/main/install.ps1 | iex
 
 # macOS / any platform with Rust
 cargo install nodewatch   # (once published to crates.io)
