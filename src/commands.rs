@@ -104,7 +104,10 @@ pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
         }
         Cmd::Net => {
             let r = crate::net::report();
-            Ok(Output::new(crate::net::text(&r), to_json(&r)))
+            Ok(Output::new(
+                crate::net::text(&r),
+                with(&r, json!({ "schema_version": SCHEMA })),
+            ))
         }
         Cmd::Guide => Ok(Output::new(GUIDE.into(), json!({ "guide": GUIDE }))),
         Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } | Cmd::Restore { .. } => {
@@ -160,14 +163,18 @@ fn report(ctx: &Ctx) -> Outcome {
     } else {
         Vec::new()
     };
+    let io = crate::io::sample_rates(Duration::from_secs(1), ctx.cancel);
     let checks = doctor::check_with_live(
         &doctor::Thresholds::default(),
         &disks,
         &sys,
         &smart::all(),
         &net,
-        Some(&baselines),
-        if live.is_empty() { None } else { Some(&live) },
+        &doctor::Extra {
+            baselines: Some(&baselines),
+            live: if live.is_empty() { None } else { Some(&live) },
+            io: &io,
+        },
     );
     let disks = disks.unwrap_or_default().mounts;
     let by = |want: &dyn Fn(&Check) -> bool| -> Vec<&Check> {
@@ -267,6 +274,7 @@ fn report(ctx: &Ctx) -> Outcome {
             .map(|s| s.temps.clone())
             .unwrap_or_default(),
         top_procs: now.procs.iter().take(5).map(|p| p.name.clone()).collect(),
+        listeners: Some(net.listeners.len()),
     };
     out.warning = not_saved(state::record_if_due_with(&disks, &machine));
     Ok(out)
@@ -327,14 +335,18 @@ fn doctor_cmd(all: bool, ctx: &Ctx) -> Outcome {
     } else {
         Vec::new()
     };
+    let io = crate::io::sample_rates(Duration::from_secs(1), ctx.cancel);
     let checks = doctor::check_with_live(
         &doctor::Thresholds::default(),
         &disks,
         &sys,
         &smart::all(),
         &net,
-        Some(&baselines),
-        if live.is_empty() { None } else { Some(&live) },
+        &doctor::Extra {
+            baselines: Some(&baselines),
+            live: if live.is_empty() { None } else { Some(&live) },
+            io: &io,
+        },
     );
     let p = ctx.paint;
     let mut text = summary_line(&checks, p) + "\n";
@@ -411,6 +423,7 @@ fn status(no_record: bool, ctx: &Ctx) -> Outcome {
                 mem_used_pct: Some(s.mem_used_pct()),
                 temps: s.temps,
                 top_procs: Vec::new(),
+                ..Default::default()
             })
             .unwrap_or_default();
         out.warning = not_saved(state::append_snapshot(&state::Snapshot::with_machine(
@@ -1094,6 +1107,7 @@ fn sys(procs: usize, by: system::ProcSort) -> Outcome {
     let mut json = with(
         &info,
         json!({
+            "schema_version": SCHEMA,
             "processes": procs_json(&now.procs, true),
             "disk_io": ios,
             "temperatures": info
@@ -1211,6 +1225,46 @@ mod tests {
         }
         assert_eq!(sys["processes"].as_array().unwrap().len(), 3);
         assert!(sys["processes"][0]["rss_kb"].is_u64());
+
+        // Golden shape: object commands carry schema_version 1 and
+        // their documented top-level keys; array commands stay arrays
+        // (per AGENTS.md, never wrapped in an object). Field
+        // removals or shape changes break this test.
+        let golden: &[(&str, &[&str])] = &[
+            (
+                "nodewatch report",
+                &["schema_version", "time", "overall", "problems", "drives"],
+            ),
+            (
+                "nodewatch net",
+                &["schema_version", "listeners", "failed_units", "containers"],
+            ),
+            (
+                "nodewatch scan /tmp --timeout 5",
+                &["schema_version", "scans", "failed"],
+            ),
+            ("nodewatch writers /tmp", &["schema_version", "rates_cover"]),
+            ("nodewatch history --since 1d", &["schema_version"]),
+            ("nodewatch prune", &["schema_version"]),
+            (
+                "nodewatch sys --procs 2",
+                &["schema_version", "processes", "disk_io"],
+            ),
+        ];
+        for (line, keys) in golden {
+            let j = run_line(line).unwrap().json;
+            assert_eq!(j["schema_version"].as_u64(), Some(1), "{line}");
+            for k in *keys {
+                assert!(j.get(*k).is_some(), "{line}: missing top-level key {k}");
+            }
+        }
+        assert!(run_line("nodewatch status --no-record")
+            .unwrap()
+            .json
+            .is_array());
+        assert!(run_line("nodewatch doctor").unwrap().json.is_array());
+        assert!(run_line("nodewatch io").unwrap().json.is_array());
+        assert!(run_line("nodewatch net").unwrap().json.is_object());
     }
 
     #[test]
@@ -1264,6 +1318,16 @@ mod tests {
                 }
                 assert!(known.contains(&word), "`{prefix}{word}` is not a command");
             }
+        }
+        // Reverse: every real command is mentioned in the guide, so
+        // agents are never pointed at a command they were not told
+        // about. Shell-only commands (watch/mcp/completions) are
+        // mentioned too, even though `run()` rejects them.
+        for cmd in &known {
+            assert!(
+                GUIDE.contains(&format!("nodewatch {cmd}")),
+                "guide does not mention `nodewatch {cmd}`"
+            );
         }
     }
 }

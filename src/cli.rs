@@ -188,6 +188,10 @@ text line per interval. Ctrl-C stops it.")]
         /// Stop after this many samples; 0 means run until interrupted.
         #[arg(long, default_value_t = 0)]
         count: usize,
+        /// Exit 2 if any sample is critical, 1 if any is a warning
+        /// (same codes as `doctor`). Without this, watch always exits 0.
+        #[arg(long, value_name = "LEVEL")]
+        fail_on: Option<String>,
     },
     /// MCP server on stdin/stdout, for AI agents. Read-only by default.
     #[command(after_help = "\

@@ -28,6 +28,9 @@ pub struct Snapshot {
     /// Top process names by CPU at snapshot time.
     #[serde(default)]
     pub top_procs: Vec<String>,
+    /// Listening sockets at snapshot time.
+    #[serde(default)]
+    pub listeners: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +40,7 @@ pub struct MachineReading {
     pub mem_used_pct: Option<f64>,
     pub temps: Vec<(String, f64)>,
     pub top_procs: Vec<String>,
+    pub listeners: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +73,7 @@ impl Snapshot {
             mem_used_pct: m.mem_used_pct,
             temps: m.temps.clone(),
             top_procs: m.top_procs.clone(),
+            listeners: m.listeners,
         }
     }
 }
@@ -304,6 +309,7 @@ pub struct Baselines {
     pub load1: Option<Baseline>,
     pub cpu_pct: Option<Baseline>,
     pub mem_used_pct: Option<Baseline>,
+    pub listeners: Option<Baseline>,
     pub window_secs: i64,
 }
 
@@ -320,6 +326,7 @@ pub fn baselines(snaps: &[Snapshot], window_secs: i64) -> Baselines {
         load1: collect(&|s| s.load1),
         cpu_pct: collect(&|s| s.cpu_pct),
         mem_used_pct: collect(&|s| s.mem_used_pct),
+        listeners: collect(&|s| s.listeners.map(|n| n as f64)),
         window_secs,
     }
 }

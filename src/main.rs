@@ -127,10 +127,16 @@ fn text_only(text: String) -> Output {
 
 /// Stream one report per interval as JSON Lines (or short text lines).
 /// Stops on Ctrl-C or after `count` samples (0 = until interrupted).
-fn watch(interval: u64, count: usize, json: bool) -> Result<Output, Failure> {
+fn watch(
+    interval: u64,
+    count: usize,
+    fail_on: Option<FailLevel>,
+    json: bool,
+) -> Result<Output, Failure> {
     stop::on_interrupt();
     let interval = Duration::from_secs(interval.max(1));
     let mut done = 0usize;
+    let mut exit = 0;
     loop {
         let ctx = Ctx {
             paint: Paint(false),
@@ -149,6 +155,12 @@ fn watch(interval: u64, count: usize, json: bool) -> Result<Output, Failure> {
                     let _ = stdout.flush();
                 } else {
                     emit(&out.text);
+                }
+                // report embeds the doctor verdict in its JSON/text;
+                // re-derive the exit from the check list so --fail-on
+                // behaves like `doctor` over every sample.
+                if let Some(level) = fail_on {
+                    exit = exit.max(worst_exit(&out, level));
                 }
             }
             Err(f) => {
@@ -175,7 +187,25 @@ fn watch(interval: u64, count: usize, json: bool) -> Result<Output, Failure> {
     }
     let mut out = text_only(String::new());
     out.raw = true;
+    out.exit = exit;
     Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailLevel {
+    Warn,
+    Crit,
+}
+
+/// Exit code for one sample under a --fail-on level: crit fails at
+/// either level; warn fails only under --fail-on warn.
+fn worst_exit(out: &Output, level: FailLevel) -> u8 {
+    let overall = out.json.get("overall").and_then(|v| v.as_str());
+    match (overall, level) {
+        (Some("crit"), _) => 2,
+        (Some("warn"), FailLevel::Warn) => 1,
+        _ => 0,
+    }
 }
 
 fn run(cli: Cli) -> Result<Output, Failure> {
@@ -203,7 +233,23 @@ fn run(cli: Cli) -> Result<Output, Failure> {
                 raw: true,
             })
         }
-        Cmd::Watch { interval, count } => watch(interval, count, cli.json),
+        Cmd::Watch {
+            interval,
+            count,
+            fail_on,
+        } => {
+            let fail_on = match fail_on.as_deref() {
+                None => None,
+                Some("warn") => Some(FailLevel::Warn),
+                Some("crit") => Some(FailLevel::Crit),
+                Some(other) => {
+                    return Err(Failure::usage(format!(
+                        "`{other}` is not a level; use `warn` or `crit`"
+                    )))
+                }
+            };
+            watch(interval, count, fail_on, cli.json)
+        }
         Cmd::Prune {
             apply: true,
             ids,

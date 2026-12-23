@@ -167,6 +167,16 @@ pub fn quote(s: &str) -> String {
 /// Measure everything, most urgent first. Borrowed readings: the
 /// caller keeps its own copy for its answer instead of loading twice.
 /// Also flag metrics far above this machine's own baseline
+/// Optional extra context for `check_with_live`: stored baselines,
+/// a live sampling window, and 1-second I/O rates. All are
+/// independent; each is skipped when absent.
+#[derive(Default)]
+pub struct Extra<'a> {
+    pub baselines: Option<&'a crate::state::Baselines>,
+    pub live: Option<&'a [crate::live::Sample]>,
+    pub io: &'a [crate::io::Rate],
+}
+
 /// (median + 2×MAD) when `baselines` is given; without baselines
 /// nothing is claimed about "usual". Baselines need >= 3 samples.
 /// Plus live-window anomalies computed
@@ -178,8 +188,7 @@ pub fn check_with_live(
     sys: &Result<system::SystemInfo, String>,
     smart: &[SmartInfo],
     net: &NetReport,
-    baselines: Option<&crate::state::Baselines>,
-    live: Option<&[crate::live::Sample]>,
+    extra: &Extra<'_>,
 ) -> Vec<Check> {
     let mut out = Vec::new();
     match disks {
@@ -212,10 +221,11 @@ pub fn check_with_live(
     }
     check_smart(t, smart, &mut out);
     check_net(net, &mut out);
-    if let Some(b) = baselines {
-        check_baselines(b, sys, &mut out);
+    check_io(extra.io, &mut out);
+    if let Some(b) = extra.baselines {
+        check_baselines(b, sys, net, &mut out);
     }
-    if let Some(samples) = live {
+    if let Some(samples) = extra.live {
         check_live(samples, sys, &mut out);
     }
     out.sort_by_key(|c| c.severity.rank());
@@ -289,6 +299,7 @@ fn check_live(
 fn check_baselines(
     b: &crate::state::Baselines,
     sys: &Result<system::SystemInfo, String>,
+    net: &NetReport,
     out: &mut Vec<Check>,
 ) {
     let Ok(sys) = sys else { return };
@@ -325,7 +336,52 @@ fn check_baselines(
             }
         }
     }
-    let _ = sys;
+    if let Some(base) = b.listeners {
+        if crate::state::is_anomalous(&base, net.listeners.len() as f64)
+            && net.listeners.len() as i64 - base.median.round() as i64 >= 3
+        {
+            out.push(
+                Check::new(
+                    "baseline:net-listeners",
+                    "listeners vs baseline",
+                    Severity::Warn,
+                )
+                .detail(format!(
+                    "{} listeners now, usual median {:.0} ({} samples, MAD {:.0})",
+                    net.listeners.len(),
+                    base.median,
+                    base.samples,
+                    base.mad
+                ))
+                .next("nodewatch net", "lists who is listening and on what"),
+            );
+        }
+    }
+}
+
+/// Sustained disk write rates: a drive writing at CI speed is
+/// healthy, but a non-CI drive pegged at > 20 MiB/s is worth a Warn.
+/// Warn only — a fast drive is not an unhealthy drive.
+fn check_io(rates: &[crate::io::Rate], out: &mut Vec<Check>) {
+    const WARN_WRITE_BPS: f64 = 20.0 * 1024.0 * 1024.0;
+    for r in rates {
+        let write_bps = r.write_kbs * 1024.0;
+        if write_bps >= WARN_WRITE_BPS {
+            out.push(
+                Check::new(
+                    format!("io:{}", r.device),
+                    format!("{} write rate", r.device),
+                    Severity::Warn,
+                )
+                .detail(format!(
+                    "writing {:.1} MiB/s ({} writes/s)",
+                    write_bps / (1024.0 * 1024.0),
+                    r.writes_per_sec.round() as u64
+                ))
+                .next("nodewatch writers", "shows who is writing"),
+            );
+        }
+    }
 }
 
 /// Failed systemd units and non-running containers are problems, not
@@ -670,8 +726,7 @@ mod tests {
             &sys,
             &[smart("/dev/sda", None, true, None)],
             &no_net,
-            None,
-            None,
+            &Extra::default(),
         );
         assert_eq!(checks.len(), 4, "disks, system, smart, net");
         assert!(checks.iter().all(|c| c.severity == Severity::Unknown));
@@ -681,7 +736,7 @@ mod tests {
         assert_eq!(exit_code(&checks), 0, "unknown is not a failure");
         let none: Result<disk::Readings, String> = Ok(Default::default());
         let err: Result<system::SystemInfo, String> = Err(String::new());
-        let none = check_with_live(&t, &none, &err, &[], &no_net, None, None);
+        let none = check_with_live(&t, &none, &err, &[], &no_net, &Extra::default());
         assert_eq!(find(&none, "disks").severity, Severity::Unknown);
         assert_eq!(find(&none, "smart").severity, Severity::Unknown);
         let failed = disk::Readings {
@@ -689,7 +744,7 @@ mod tests {
             ..Default::default()
         };
         let ok: Result<disk::Readings, String> = Ok(failed);
-        let checks = check_with_live(&t, &ok, &err, &[], &no_net, None, None);
+        let checks = check_with_live(&t, &ok, &err, &[], &no_net, &Extra::default());
         assert_eq!(find(&checks, "disk:/usb").severity, Severity::Unknown);
     }
     #[test]
@@ -719,8 +774,7 @@ mod tests {
                 containers: vec![],
                 unavailable: true,
             },
-            None,
-            None,
+            &Extra::default(),
         );
         assert!(checks[0].is_problem() && !checks.last().unwrap().is_problem());
         let full = find(&checks, "disk:/my data");
@@ -741,6 +795,111 @@ mod tests {
         assert_eq!((exit_code(&checks), overall(&checks)), (2, "crit"));
     }
     #[test]
+    fn io_write_rate_warns_only_above_threshold() {
+        let mut out = Vec::new();
+        check_io(
+            &[
+                crate::io::Rate {
+                    device: "fast".into(),
+                    read_kbs: 0.0,
+                    write_kbs: 25_000.0,
+                    reads_per_sec: 0.0,
+                    writes_per_sec: 100.0,
+                },
+                crate::io::Rate {
+                    device: "slow".into(),
+                    read_kbs: 0.0,
+                    write_kbs: 100.0,
+                    reads_per_sec: 0.0,
+                    writes_per_sec: 1.0,
+                },
+            ],
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "io:fast");
+        assert_eq!(out[0].severity, Severity::Warn);
+        assert!(out[0].next.iter().any(|n| n.command == "nodewatch writers"));
+    }
+
+    #[test]
+    fn listener_baseline_warns_only_on_a_real_spike() {
+        use crate::net::Listener;
+        let base = crate::state::Baselines {
+            load1: None,
+            cpu_pct: None,
+            mem_used_pct: None,
+            listeners: Some(crate::state::Baseline {
+                median: 10.0,
+                mad: 1.0,
+                samples: 5,
+                window_secs: 7 * 86_400,
+            }),
+            window_secs: 7 * 86_400,
+        };
+        let net = |n: usize| NetReport {
+            listeners: (0..n)
+                .map(|_| Listener {
+                    proto: "tcp".into(),
+                    addr: "0.0.0.0".into(),
+                    port: 1,
+                    pid: None,
+                    process: None,
+                })
+                .collect(),
+            failed_units: vec![],
+            containers: vec![],
+            unavailable: false,
+        };
+        let empty_sys = Ok(system::SystemInfo {
+            hostname: String::new(),
+            os: String::new(),
+            kernel: String::new(),
+            uptime_secs: 0,
+            load: [0.0; 3],
+            cpu: system::CpuInfo {
+                model: String::new(),
+                cores: 0,
+                threads: 0,
+                max_mhz: 0.0,
+                flags: vec![],
+                usage_pct: 0.0,
+                freq_mhz: vec![],
+            },
+            mem: system::MemInfo {
+                total: 0,
+                used: 0,
+                free: 0,
+                available: 0,
+                cached: 0,
+                buffers: 0,
+            },
+            swap: system::MemInfo {
+                total: 0,
+                used: 0,
+                free: 0,
+                available: 0,
+                cached: 0,
+                buffers: 0,
+            },
+            devices: vec![],
+            temps: vec![],
+        });
+        let mut out = Vec::new();
+        check_baselines(&base, &empty_sys, &net(20), &mut out);
+        assert!(
+            out.iter().any(|c| c.id == "baseline:net-listeners"),
+            "{out:?}"
+        );
+        out.clear();
+        check_baselines(&base, &empty_sys, &net(11), &mut out);
+        assert!(
+            !out.iter().any(|c| c.id == "baseline:net-listeners"),
+            "one extra listener is not a spike"
+        );
+    }
+
+    #[test]
     fn quoting() {
         assert_eq!(quote("/mnt/a-b_1"), "/mnt/a-b_1");
         assert_eq!(quote("/a b"), "'/a b'");
@@ -759,8 +918,7 @@ mod tests {
                 containers: vec![],
                 unavailable: true
             },
-            None,
-            None,
+            &Extra::default(),
         )
         .is_empty());
     }

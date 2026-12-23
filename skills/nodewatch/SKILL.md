@@ -18,6 +18,7 @@ anything.
 | Question | Command |
 |---|---|
 | What is wrong? | `nodewatch report --json` |
+| All drives at a glance? | `nodewatch status --json` |
 | What is using space? | `nodewatch scan /path --json --timeout 60` |
 | What is using up inodes? | `nodewatch scan /path --by files --json` |
 | Who is writing? | `nodewatch writers /path --json` |
@@ -73,6 +74,14 @@ Quarantined items can be purged permanently once old enough:
 `nodewatch purge-quarantine --apply --yes`. MCP: `plan_purge_quarantine`
 then `purge_quarantine` with `confirm: true`. Purge uses the quarantine
 name's timestamp, never file mtimes, and re-checks ownership and use.
+
+## Shell-level commands
+
+`nodewatch mcp` runs the MCP server on stdin/stdout for agent clients
+(read-only by default; `--allow-prune` adds the deletion tools).
+`nodewatch guide` prints this skill. `nodewatch completions <shell>`
+generates shell completions. These are not called through the MCP
+tools; they are how the CLI itself is set up.
 
 ## Exit codes and errors
 
