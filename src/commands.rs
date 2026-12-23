@@ -134,12 +134,7 @@ fn report(ctx: &Ctx) -> Outcome {
     let disks = disk::readings().map_err(|e| format!("{e:#}"));
     let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
     let now = system::activity(5, system::ProcSort::Cpu);
-    let checks = doctor::check(
-        &doctor::Thresholds::default(),
-        disks.clone(),
-        sys.clone(),
-        &smart::all(),
-    );
+    let checks = doctor::check(&doctor::Thresholds::default(), &disks, &sys, &smart::all());
     let disks = disks.unwrap_or_default().mounts;
     let by = |want: &dyn Fn(&Check) -> bool| -> Vec<&Check> {
         checks.iter().filter(|c| want(c)).collect()
@@ -603,26 +598,30 @@ fn prune_list(cands: &[Candidate]) -> Output {
     }
     let mut text = String::from("Can be deleted:\n");
     text.push_str(&prune_table(cands));
-    for st in disk::drives().unwrap_or_default() {
-        let bytes: u64 = cands
-            .iter()
-            .filter(|c| c.mountpoint.as_ref() == Some(&st.mount.mountpoint))
-            .filter_map(|c| c.bytes)
-            .sum();
-        if bytes > 0 {
-            let after = Stats {
-                used: st.used.saturating_sub(bytes),
-                avail: st.avail + bytes,
-                ..st.clone()
-            };
-            let _ = writeln!(
-                text,
-                "\nWould free about {} on {}: from {:.0}% to about {:.0}% full.",
-                human(bytes),
-                clean(&st.mount.mountpoint),
-                st.used_pct(),
-                after.used_pct()
-            );
+    // One readings pass for the whole table, not one per drive.
+    let readings = disk::readings().ok();
+    if let Some(r) = &readings {
+        for st in r.mounts.iter().filter(|s| s.alias_of.is_none()) {
+            let bytes: u64 = cands
+                .iter()
+                .filter(|c| c.mountpoint.as_ref() == Some(&st.mount.mountpoint))
+                .filter_map(|c| c.bytes)
+                .sum();
+            if bytes > 0 {
+                let after = Stats {
+                    used: st.used.saturating_sub(bytes),
+                    avail: st.avail + bytes,
+                    ..st.clone()
+                };
+                let _ = writeln!(
+                    text,
+                    "\nWould free about {} on {}: from {:.0}% to about {:.0}% full.",
+                    human(bytes),
+                    clean(&st.mount.mountpoint),
+                    st.used_pct(),
+                    after.used_pct()
+                );
+            }
         }
     }
     text.push_str(

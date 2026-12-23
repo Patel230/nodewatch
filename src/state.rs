@@ -171,13 +171,38 @@ pub fn baseline(snaps: &[Snapshot], secs: i64, now: i64) -> Option<&Snapshot> {
 
 /// Save a snapshot unless there is one from the last hour, so that `history`
 /// has something to compare with even if nobody runs `status`.
+/// Only the tail of the file is read: a recent snapshot sits there.
 pub fn record_if_due(stats: &[Stats]) -> Result<()> {
     let now = now_unix();
-    let recent = |s: &Snapshot| (0..3600).contains(&(now - s.ts));
-    if !stats.is_empty() && !load()?.iter().any(recent) {
+    if !stats.is_empty() && !recent_snapshot()?.is_some_and(|ts| (0..3600).contains(&(now - ts))) {
         append_snapshot(&Snapshot::now(stats))?;
     }
     Ok(())
+}
+
+/// Timestamp of the newest snapshot in the file, if any. Scans the
+/// tail backwards (64 KiB is plenty for a few dozen snapshots), so a
+/// recent snapshot is found without parsing the whole history. A
+/// malformed or half-written last line falls back to the one before.
+fn recent_snapshot() -> Result<Option<i64>> {
+    let p = history_file();
+    let data = match fs::read(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        r => r.with_context(|| format!("reading {}", p.display()))?,
+    };
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let tail = &data[data.len().saturating_sub(64 * 1024)..];
+    for line in tail.rsplit(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(s) = serde_json::from_slice::<Snapshot>(line) {
+            return Ok(Some(s.ts));
+        }
+    }
+    Ok(None)
 }
 
 /// Drives in the snapshot that are not mounted now.

@@ -62,6 +62,8 @@ pub struct Device {
 #[cfg(target_os = "linux")]
 impl SystemInfo {
     pub fn load_all() -> Result<Self> {
+        // One /proc/meminfo pass feeds both memory and swap.
+        let (mem, swap) = read_mem_and_swap()?;
         Ok(Self {
             hostname: fs::read_to_string("/etc/hostname")
                 .map(|s| s.trim().to_string())
@@ -73,8 +75,8 @@ impl SystemInfo {
             uptime_secs: read_uptime().context("read /proc/uptime")?,
             load: read_loadavg().context("read /proc/loadavg")?,
             cpu: read_cpu()?,
-            mem: read_mem()?,
-            swap: read_swap()?,
+            mem,
+            swap,
             devices: read_devices(),
             temps: read_temps(),
         })
@@ -193,29 +195,39 @@ fn read_cpu() -> Result<CpuInfo> {
 
 #[cfg(target_os = "linux")]
 fn read_cpu_usage() -> f64 {
-    if let Ok(s) = fs::read_to_string("/proc/stat") {
-        if let Some(line) = s.lines().next() {
-            // First 8 fields only: guest time is already inside user time.
-            let vals: Vec<u64> = line
-                .split_whitespace()
-                .skip(1)
-                .take(8)
-                .filter_map(|v| v.parse().ok())
-                .collect();
-            if vals.len() >= 4 {
-                let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
-                let total: u64 = vals.iter().sum();
-                if total > 0 {
-                    return (1.0 - idle as f64 / total as f64) * 100.0;
-                }
+    // First line only: guest time is already inside user time.
+    let Some(line) = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| s.lines().next().map(str::to_owned))
+    else {
+        return 0.0;
+    };
+    let mut vals = [0u64; 8];
+    let mut n = 0;
+    for v in line.split_whitespace().skip(1).take(8) {
+        if n == 8 {
+            break;
+        }
+        match v.parse() {
+            Ok(x) => {
+                vals[n] = x;
+                n += 1;
             }
+            Err(_) => return 0.0,
+        }
+    }
+    if n >= 4 {
+        let idle = vals[3] + vals[4];
+        let total: u64 = vals.iter().sum();
+        if total > 0 {
+            return (1.0 - idle as f64 / total as f64) * 100.0;
         }
     }
     0.0
 }
 
 #[cfg(target_os = "linux")]
-fn read_mem() -> Result<MemInfo> {
+fn read_mem_and_swap() -> Result<(MemInfo, MemInfo)> {
     let m = parse_meminfo()?;
     let need = |k: &str| -> Result<u64> {
         m.get(k)
@@ -228,38 +240,29 @@ fn read_mem() -> Result<MemInfo> {
     let avail = need("MemAvailable")?;
     let cached = m.get("Cached").copied().unwrap_or(0) * 1024;
     let buffers = m.get("Buffers").copied().unwrap_or(0) * 1024;
-    Ok(MemInfo {
-        total,
-        used: total
-            .saturating_sub(free)
-            .saturating_sub(cached)
-            .saturating_sub(buffers),
-        free,
-        available: avail,
-        cached,
-        buffers,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn read_swap() -> Result<MemInfo> {
-    let m = parse_meminfo()?;
-    let need = |k: &str| -> Result<u64> {
-        m.get(k)
-            .copied()
-            .map(|v| v * 1024)
-            .ok_or_else(|| anyhow::anyhow!("{k} missing from /proc/meminfo"))
-    };
-    let total = need("SwapTotal")?;
-    let free = need("SwapFree")?;
-    Ok(MemInfo {
-        total,
-        used: total.saturating_sub(free),
-        free,
-        available: free,
-        cached: 0,
-        buffers: 0,
-    })
+    let swap_total = need("SwapTotal")?;
+    let swap_free = need("SwapFree")?;
+    Ok((
+        MemInfo {
+            total,
+            used: total
+                .saturating_sub(free)
+                .saturating_sub(cached)
+                .saturating_sub(buffers),
+            free,
+            available: avail,
+            cached,
+            buffers,
+        },
+        MemInfo {
+            total: swap_total,
+            used: swap_total.saturating_sub(swap_free),
+            free: swap_free,
+            available: swap_free,
+            cached: 0,
+            buffers: 0,
+        },
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -295,9 +298,6 @@ fn read_devices() -> Vec<Device> {
         }
         // Only whole disks: /sys/block/<name> exists and it's not a partition.
         let base = format!("/sys/block/{name}");
-        if !path_exists(&base) {
-            continue;
-        }
         if fs::read_to_string(format!("{base}/partition"))
             .map(|s| s.trim() != "0")
             .unwrap_or(false)
@@ -311,6 +311,8 @@ fn read_devices() -> Vec<Device> {
         else {
             continue;
         };
+        // `size` was readable, so this path exists; the partition check above
+        // already proved it is a whole disk. Do not stat it again.
         let model = read_sysfs(&format!("{base}/device/model"));
         let serial = read_sysfs(&format!("{base}/device/serial"));
         let firmware = read_sysfs(&format!("{base}/device/rev"));
@@ -349,10 +351,6 @@ fn read_devices() -> Vec<Device> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
-}
-
-fn path_exists(p: &str) -> bool {
-    std::path::Path::new(p).exists()
 }
 
 fn read_sysfs(p: &str) -> String {

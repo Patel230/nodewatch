@@ -183,6 +183,11 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
         opts,
         cancel,
         progress,
+        // Unix: the metadata already read. Non-Unix: device() is always 0,
+        // so the volume is identified from the path's root component.
+        #[cfg(unix)]
+        root_dev: device(&root_md),
+        #[cfg(not(unix))]
         root_dev: device_of_path(&root),
         linked: Mutex::new(HashSet::new()),
     };
@@ -205,6 +210,12 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
         match fs::symlink_metadata(&path) {
             Ok(md) if md.is_dir() => {
                 // Other drives and /proc are mounted here, not stored here.
+                // `md` is already the entry's metadata: use its device.
+                #[cfg(unix)]
+                if device(&md) == shared.root_dev {
+                    children.push(path);
+                }
+                #[cfg(not(unix))]
                 if device_of_path(&path) == shared.root_dev {
                     children.push(path);
                 }
@@ -337,7 +348,14 @@ fn walk(top: &Path, shared: &Shared, out: &mut Found) {
             }
         };
         if md.is_dir() {
-            // Mountpoints are yielded but not entered.
+            // Mountpoints are yielded but not entered. On Unix `md` already
+            // carries the device, so no extra stat per entry. Off Unix
+            // device() is always 0, so use the path's root component.
+            #[cfg(unix)]
+            if device(&md) != shared.root_dev {
+                continue;
+            }
+            #[cfg(not(unix))]
             if device_of_path(entry.path()) != shared.root_dev {
                 continue;
             }
@@ -351,6 +369,7 @@ fn walk(top: &Path, shared: &Shared, out: &mut Found) {
                 });
             }
         }
+
         let bytes = shared.size(&md);
         for i in &open {
             out.dirs[*i].bytes += bytes;
@@ -437,10 +456,6 @@ pub fn allocated(md: &Metadata) -> u64 {
     } else {
         0
     }
-}
-#[cfg(unix)]
-pub fn device_of_path(path: &Path) -> u64 {
-    fs::metadata(path).map(|md| device(&md)).unwrap_or(0)
 }
 #[cfg(not(unix))]
 pub fn device_of_path(path: &Path) -> u64 {

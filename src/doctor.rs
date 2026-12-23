@@ -165,25 +165,23 @@ pub fn quote(s: &str) -> String {
 
 /// Measure everything, most urgent first.
 pub fn run(t: Thresholds) -> Vec<Check> {
-    check(
-        &t,
-        disk::readings().map_err(|e| format!("{e:#}")),
-        system::SystemInfo::load_all().map_err(|e| format!("{e:#}")),
-        &smart::all(),
-    )
+    let disks = disk::readings().map_err(|e| format!("{e:#}"));
+    let sys = system::SystemInfo::load_all().map_err(|e| format!("{e:#}"));
+    check(&t, &disks, &sys, &smart::all())
 }
 
-/// The same, from readings already taken.
+/// The same, from readings already taken. Borrowed: the caller keeps
+/// its own copy for its answer instead of loading everything twice.
 pub fn check(
     t: &Thresholds,
-    disks: Result<disk::Readings, String>,
-    sys: Result<system::SystemInfo, String>,
+    disks: &Result<disk::Readings, String>,
+    sys: &Result<system::SystemInfo, String>,
     smart: &[SmartInfo],
 ) -> Vec<Check> {
     let mut out = Vec::new();
     match disks {
         Ok(r) if !r.mounts.is_empty() || !r.failed.is_empty() => {
-            let all = r.mounts;
+            let all = &r.mounts;
             for (mount, why) in &r.failed {
                 let id = format!("disk:{mount}");
                 out.push(
@@ -192,7 +190,7 @@ pub fn check(
                 );
             }
             for st in all.iter().filter(|s| s.alias_of.is_none()) {
-                check_drive(t, st, &disk::aliases(&all, &st.mount.mountpoint), &mut out);
+                check_drive(t, st, &disk::aliases(all, &st.mount.mountpoint), &mut out);
             }
         }
         Ok(_) => out.push(
@@ -203,7 +201,7 @@ pub fn check(
         ),
     }
     match sys {
-        Ok(sys) => check_system(t, &sys, &mut out),
+        Ok(sys) => check_system(t, sys, &mut out),
         Err(e) => out.push(
             Check::new("system", "memory, load and temperature", Severity::Unknown)
                 .detail(format!("not checked: {e}")),
@@ -490,26 +488,26 @@ mod tests {
     #[test]
     fn unmeasured_is_reported_not_hidden() {
         let t = Thresholds::default();
-        let checks = check(
-            &t,
-            Err("no /proc".into()),
-            Err("no /proc".into()),
-            &[smart("/dev/sda", None, true, None)],
-        );
+        let disks: Result<disk::Readings, String> = Err("no /proc".into());
+        let sys: Result<system::SystemInfo, String> = Err("no /proc".into());
+        let checks = check(&t, &disks, &sys, &[smart("/dev/sda", None, true, None)]);
         assert_eq!(checks.len(), 3);
         assert!(checks.iter().all(|c| c.severity == Severity::Unknown));
         assert!(find(&checks, "smart:/dev/sda")
             .detail
             .contains("needs root"));
         assert_eq!(exit_code(&checks), 0, "unknown is not a failure");
-        let none = check(&t, Ok(Default::default()), Err(String::new()), &[]);
+        let none: Result<disk::Readings, String> = Ok(Default::default());
+        let err: Result<system::SystemInfo, String> = Err(String::new());
+        let none = check(&t, &none, &err, &[]);
         assert_eq!(find(&none, "disks").severity, Severity::Unknown);
         assert_eq!(find(&none, "smart").severity, Severity::Unknown);
         let failed = disk::Readings {
             failed: vec![("/usb".into(), "I/O error".into())],
             ..Default::default()
         };
-        let checks = check(&t, Ok(failed), Err(String::new()), &[]);
+        let ok: Result<disk::Readings, String> = Ok(failed);
+        let checks = check(&t, &ok, &err, &[]);
         assert_eq!(find(&checks, "disk:/usb").severity, Severity::Unknown);
     }
     #[test]
@@ -519,13 +517,16 @@ mod tests {
             drive("/my data", 97, None),
             drive("/bind", 97, Some("/my data")),
         ];
+        let readings = disk::Readings {
+            mounts: disks,
+            failed: Vec::new(),
+        };
+        let disks: Result<disk::Readings, String> = Ok(readings);
+        let err: Result<system::SystemInfo, String> = Err(String::new());
         let checks = check(
             &Thresholds::default(),
-            Ok(disk::Readings {
-                mounts: disks,
-                failed: Vec::new(),
-            }),
-            Err(String::new()),
+            &disks,
+            &err,
             &[
                 smart("/dev/sda", Some(false), false, None),
                 smart("/dev/nvme0n1", Some(true), false, Some(80)),

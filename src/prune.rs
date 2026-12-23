@@ -74,8 +74,13 @@ const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 /// Scan for safe-to-clean candidates, biggest first. Deletes nothing. Ends
 /// early, with what it has, once `cancel` is set.
 pub fn candidates(cancel: &AtomicBool) -> Vec<Candidate> {
-    let drives = crate::disk::all_stats().unwrap_or_default();
-    let mount = |p: &Path| crate::disk::drive_of(&drives, p).map(|s| s.mount.mountpoint.clone());
+    candidates_with(cancel, &crate::disk::all_stats().unwrap_or_default())
+}
+
+/// The listing from drives already read, so a caller that just read
+/// them does not read them again.
+pub fn candidates_with(cancel: &AtomicBool, drives: &[crate::disk::Stats]) -> Vec<Candidate> {
+    let mount = |p: &Path| crate::disk::drive_of(drives, p).map(|s| s.mount.mountpoint.clone());
     let mut out = Vec::new();
     // 1. Stale /tmp/.tmp* (agent leftovers; untouched for 24h).
     // Its real path, because that is what the system reports for open files.

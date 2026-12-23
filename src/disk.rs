@@ -242,13 +242,6 @@ pub fn all_stats() -> Result<Vec<Stats>> {
     Ok(readings()?.mounts)
 }
 
-/// Each drive once.
-pub fn drives() -> Result<Vec<Stats>> {
-    let mut all = all_stats()?;
-    all.retain(|s| s.alias_of.is_none());
-    Ok(all)
-}
-
 /// Where else this drive is mounted.
 pub fn aliases<'a>(all: &'a [Stats], mountpoint: &str) -> Vec<&'a str> {
     all.iter()

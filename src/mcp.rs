@@ -80,6 +80,8 @@ struct Running {
 
 struct Server<W: Write + Send + 'static> {
     out: Arc<Mutex<W>>,
+    /// Built once: the definitions are static for the server's life.
+    tool_defs: Vec<Value>,
     allow_prune: bool,
     /// Version agreed in `initialize`, if there was one.
     session: Mutex<Option<String>>,
@@ -97,6 +99,7 @@ struct Server<W: Write + Send + 'static> {
 pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W, allow_prune: bool) {
     let server = Arc::new(Server {
         out: Arc::new(Mutex::new(output)),
+        tool_defs: tools(allow_prune),
         allow_prune,
         session: Mutex::new(None),
         running: Mutex::new(HashMap::new()),
@@ -324,7 +327,7 @@ impl<W: Write + Send + 'static> Server<W> {
                 "cacheScope": "public",
             }),
             ("tools/list", _) => {
-                let mut r = json!({ "tools": tools(self.allow_prune) });
+                let mut r = json!({ "tools": self.tool_defs });
                 if era == Era::Modern {
                     r["ttlMs"] = json!(300_000);
                     r["cacheScope"] = json!("public");
@@ -396,8 +399,29 @@ impl<W: Write + Send + 'static> Server<W> {
             Value::Object(o) => o,
             _ => return Err(rpc(INVALID_PARAMS, "arguments must be an object")),
         };
-        let known = tools(true);
-        let Some(tool) = known.iter().find(|t| t["name"] == name) else {
+        // tool_defs omits apply_cleanup when read-only. Unknown names are
+        // protocol errors; apply_cleanup on a read-only server is a
+        // fixable mistake, so it gets the same friendly result as before.
+        if !self.allow_prune && name == "apply_cleanup" {
+            let ids: Vec<String> = params["arguments"]["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let flags: Vec<String> = ids
+                .iter()
+                .map(|i| format!("--id {}", crate::doctor::quote(i)))
+                .collect();
+            return Ok(json!({
+                "content": [{ "type": "text", "text": format!(
+                    "This server is read-only and deleted nothing. The user can run: nodewatch prune --apply {}",
+                    flags.join(" ")
+                ) }],
+                "isError": true,
+            }));
+        }
+        let Some(tool) = self.tool_defs.iter().find(|t| t["name"] == name) else {
             return Err(rpc(INVALID_PARAMS, format!("Unknown tool: {name}")));
         };
         // Mistakes the model can fix are results, not protocol errors.
@@ -652,11 +676,16 @@ struct Held<'a>(&'a AtomicUsize);
 
 impl<'a> Held<'a> {
     fn take(n: &'a AtomicUsize, max: usize) -> Option<Self> {
-        n.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-            (v < max).then_some(v + 1)
-        })
-        .ok()
-        .map(|_| Self(n))
+        let mut cur = n.load(Ordering::SeqCst);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match n.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(n)),
+                Err(next) => cur = next,
+            }
+        }
     }
 }
 
@@ -926,6 +955,7 @@ mod tests {
     fn server(allow_prune: bool) -> Arc<Server<Sink>> {
         Arc::new(Server {
             out: Arc::new(Mutex::new(Sink::default())),
+            tool_defs: tools(allow_prune),
             allow_prune,
             session: Mutex::new(None),
             running: Mutex::new(HashMap::new()),

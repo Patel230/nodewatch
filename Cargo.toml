@@ -17,7 +17,17 @@ crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-libc = "0.2"
 walkdir = "2"
 clap_complete = "4"
+
+# Only the non-Linux backend uses sysinfo; Linux reads /proc and /sys.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { version = "0.38", features = ["system", "disk", "user"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
