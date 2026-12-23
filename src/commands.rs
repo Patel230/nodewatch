@@ -138,15 +138,24 @@ fn report(ctx: &Ctx) -> Outcome {
     let disks = disk::readings().map_err(|e| format!("{e:#}"));
     let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
     let now = system::activity(5, system::ProcSort::Cpu);
-    let baselines = crate::state::baselines(&crate::state::load().unwrap_or_default(), 7 * 86_400);
+    let history = crate::state::load().unwrap_or_default();
+    let baselines = crate::state::baselines(&history, 7 * 86_400);
     let net = crate::net::report();
-    let checks = doctor::check_with_baselines(
+    // No history needed: when stored baselines are too thin, take
+    // three live samples seconds apart and baseline against those.
+    let live = if baselines.load1.is_none() && baselines.cpu_pct.is_none() {
+        crate::live::collect(3, std::time::Duration::from_secs(1), ctx.cancel)
+    } else {
+        Vec::new()
+    };
+    let checks = doctor::check_with_live(
         &doctor::Thresholds::default(),
         &disks,
         &sys,
         &smart::all(),
         &net,
         Some(&baselines),
+        if live.is_empty() { None } else { Some(&live) },
     );
     let disks = disks.unwrap_or_default().mounts;
     let by = |want: &dyn Fn(&Check) -> bool| -> Vec<&Check> {
@@ -296,15 +305,24 @@ fn check_line(c: &Check, p: Paint) -> String {
 fn doctor_cmd(all: bool, ctx: &Ctx) -> Outcome {
     let disks = disk::readings().map_err(|e| format!("{e:#}"));
     let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
-    let baselines = crate::state::baselines(&crate::state::load().unwrap_or_default(), 7 * 86_400);
+    let history = crate::state::load().unwrap_or_default();
+    let baselines = crate::state::baselines(&history, 7 * 86_400);
     let net = crate::net::report();
-    let checks = doctor::check_with_baselines(
+    // No history needed: when stored baselines are too thin, take
+    // three live samples seconds apart and baseline against those.
+    let live = if baselines.load1.is_none() && baselines.cpu_pct.is_none() {
+        crate::live::collect(3, std::time::Duration::from_secs(1), ctx.cancel)
+    } else {
+        Vec::new()
+    };
+    let checks = doctor::check_with_live(
         &doctor::Thresholds::default(),
         &disks,
         &sys,
         &smart::all(),
         &net,
         Some(&baselines),
+        if live.is_empty() { None } else { Some(&live) },
     );
     let p = ctx.paint;
     let mut text = summary_line(&checks, p) + "\n";

@@ -4,6 +4,7 @@ mod disk;
 mod doctor;
 mod failure;
 mod io;
+mod live;
 mod mcp;
 mod net;
 mod prune;

@@ -166,16 +166,20 @@ pub fn quote(s: &str) -> String {
 
 /// Measure everything, most urgent first. Borrowed readings: the
 /// caller keeps its own copy for its answer instead of loading twice.
-/// Also flag metrics far above this machine's own 7-day baseline
+/// Also flag metrics far above this machine's own baseline
 /// (median + 2×MAD) when `baselines` is given; without baselines
 /// nothing is claimed about "usual". Baselines need >= 3 samples.
-pub fn check_with_baselines(
+/// Plus live-window anomalies computed
+/// from samples taken seconds ago — no history file needed. Used
+/// when stored history is too thin to baseline.
+pub fn check_with_live(
     t: &Thresholds,
     disks: &Result<disk::Readings, String>,
     sys: &Result<system::SystemInfo, String>,
     smart: &[SmartInfo],
     net: &NetReport,
     baselines: Option<&crate::state::Baselines>,
+    live: Option<&[crate::live::Sample]>,
 ) -> Vec<Check> {
     let mut out = Vec::new();
     match disks {
@@ -211,8 +215,73 @@ pub fn check_with_baselines(
     if let Some(b) = baselines {
         check_baselines(b, sys, &mut out);
     }
+    if let Some(samples) = live {
+        check_live(samples, sys, &mut out);
+    }
     out.sort_by_key(|c| c.severity.rank());
     out
+}
+
+/// Live-window anomalies: current sample vs the median of the
+/// samples just taken. No history, no files — three samples one
+/// second apart are enough to say "load just spiked".
+fn check_live(
+    samples: &[crate::live::Sample],
+    sys: &Result<system::SystemInfo, String>,
+    out: &mut Vec<Check>,
+) {
+    let Ok(sys) = sys else { return };
+    let loads: Vec<f64> = samples.iter().map(|s| s.load1).collect();
+    let cpus: Vec<f64> = samples.iter().filter_map(|s| s.cpu_pct).collect();
+    let mems: Vec<f64> = samples.iter().map(|s| s.mem_used_pct).collect();
+    let temps: Vec<f64> = samples.iter().filter_map(|s| s.temp_max_c).collect();
+    for (label, vals, now) in [
+        ("load", &loads, sys.load[0]),
+        ("cpu", &cpus, sys.cpu.usage_pct),
+        ("memory", &mems, sys.mem_used_pct()),
+        (
+            "temperature",
+            &temps,
+            sys.temps.iter().map(|(_, c)| *c).fold(0.0f64, f64::max),
+        ),
+    ] {
+        if let Some(b) = crate::live::live_baseline(vals) {
+            if crate::live::is_live_anomalous(&b, now) {
+                out.push(
+                    Check::new(
+                        format!("live:{label}"),
+                        format!("{label} vs live window"),
+                        Severity::Warn,
+                    )
+                    .detail(format!(
+                        "{label} is {now:.1}, live median {:.1} ({} samples, MAD {:.1})",
+                        b.median, b.samples, b.mad
+                    ))
+                    .next("nodewatch sys", "shows what is running now"),
+                );
+            }
+        }
+    }
+    // Root-drive short-horizon forecast from the live window.
+    if let Some(first) = samples.first() {
+        if let Some(last) = samples.last() {
+            if let Some(f) = crate::live::live_forecast(first, last) {
+                if let Some(days) = f.days_until_full {
+                    if days < 30.0 {
+                        out.push(
+                            Check::new("live:root-forecast", "root drive forecast", Severity::Warn)
+                                .detail(format!(
+                                    "growing {:.1} GiB/day over {}s — full in ~{days:.0} days",
+                                    f.bytes_per_day / (1024.0 * 1024.0 * 1024.0),
+                                    f.window_secs
+                                ))
+                                .next("nodewatch scan /", "finds what is growing"),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// "Unusual for this machine" checks: current reading vs its own
@@ -595,12 +664,13 @@ mod tests {
             containers: vec![],
             unavailable: true,
         };
-        let checks = check_with_baselines(
+        let checks = check_with_live(
             &t,
             &disks,
             &sys,
             &[smart("/dev/sda", None, true, None)],
             &no_net,
+            None,
             None,
         );
         assert_eq!(checks.len(), 4, "disks, system, smart, net");
@@ -611,7 +681,7 @@ mod tests {
         assert_eq!(exit_code(&checks), 0, "unknown is not a failure");
         let none: Result<disk::Readings, String> = Ok(Default::default());
         let err: Result<system::SystemInfo, String> = Err(String::new());
-        let none = check_with_baselines(&t, &none, &err, &[], &no_net, None);
+        let none = check_with_live(&t, &none, &err, &[], &no_net, None, None);
         assert_eq!(find(&none, "disks").severity, Severity::Unknown);
         assert_eq!(find(&none, "smart").severity, Severity::Unknown);
         let failed = disk::Readings {
@@ -619,7 +689,7 @@ mod tests {
             ..Default::default()
         };
         let ok: Result<disk::Readings, String> = Ok(failed);
-        let checks = check_with_baselines(&t, &ok, &err, &[], &no_net, None);
+        let checks = check_with_live(&t, &ok, &err, &[], &no_net, None, None);
         assert_eq!(find(&checks, "disk:/usb").severity, Severity::Unknown);
     }
     #[test]
@@ -635,7 +705,7 @@ mod tests {
         };
         let disks: Result<disk::Readings, String> = Ok(readings);
         let err: Result<system::SystemInfo, String> = Err(String::new());
-        let checks = check_with_baselines(
+        let checks = check_with_live(
             &Thresholds::default(),
             &disks,
             &err,
@@ -649,6 +719,7 @@ mod tests {
                 containers: vec![],
                 unavailable: true,
             },
+            None,
             None,
         );
         assert!(checks[0].is_problem() && !checks.last().unwrap().is_problem());
@@ -677,7 +748,7 @@ mod tests {
     }
     #[test]
     fn doctor_runs_live() {
-        assert!(!check_with_baselines(
+        assert!(!check_with_live(
             &Thresholds::default(),
             &Err("no /proc".into()),
             &Err("no /proc".into()),
@@ -688,7 +759,8 @@ mod tests {
                 containers: vec![],
                 unavailable: true
             },
-            None
+            None,
+            None,
         )
         .is_empty());
     }
