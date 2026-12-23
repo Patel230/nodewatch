@@ -13,7 +13,6 @@ mod smart;
 mod state;
 mod stop;
 mod system;
-mod tui;
 mod when;
 #[cfg(target_os = "linux")]
 mod writers;
@@ -54,7 +53,7 @@ fn main() -> ExitCode {
             if let Some(w) = &out.warning {
                 note(&format!("nodewatch: {w}"));
             }
-            // Completions and watch are not JSON-shaped; wrapping them
+            // Completions are not JSON-shaped; wrapping them
             // would break shell installation and the TUI exit.
             let text = if json && !out.raw {
                 to_text(&out)
@@ -126,16 +125,6 @@ fn text_only(text: String) -> Output {
 
 fn run(cli: Cli) -> Result<Output, Failure> {
     match cli.cmd.unwrap_or(Cmd::Report) {
-        Cmd::Watch { interval } => {
-            if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
-                return Err(Failure::usage("`watch` needs a terminal")
-                    .hint("for one answer instead, run: nodewatch report"));
-            }
-            tui::run(interval)?;
-            let mut out = text_only(String::new());
-            out.raw = true;
-            Ok(out)
-        }
         Cmd::Mcp { allow_prune } => {
             if std::io::stdin().is_terminal() {
                 eprintln!("nodewatch: waiting for an MCP client on stdin; Ctrl-C to stop.");

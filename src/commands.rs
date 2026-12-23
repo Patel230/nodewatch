@@ -27,7 +27,7 @@ pub struct Output {
     pub exit: u8,
     /// Something went wrong that did not stop the command.
     pub warning: Option<String>,
-    /// Emit `text` verbatim even under --json (completions, watch).
+    /// Emit `text` verbatim even under --json (completions).
     pub raw: bool,
 }
 
@@ -91,7 +91,7 @@ pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
             Ok(Output::new(smart::text(&infos), to_json(&infos)))
         }
         Cmd::Guide => Ok(Output::new(GUIDE.into(), json!({ "guide": GUIDE }))),
-        Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } => {
+        Cmd::Mcp { .. } | Cmd::Completions { .. } => {
             Err(Failure::usage("this command only works from a shell"))
         }
     }
@@ -174,7 +174,6 @@ fn report(ctx: &Ctx) -> Outcome {
         let _ = writeln!(text, "\n");
     }
     let _ = writeln!(text, "What to do:      nodewatch doctor");
-    let _ = writeln!(text, "Live dashboard:  nodewatch watch");
     let _ = writeln!(text, "All commands:    nodewatch --help");
 
     let ts = state::now_unix();
@@ -813,14 +812,14 @@ fn procs_json(procs: &[system::ProcStat], commands: bool) -> Vec<Value> {
         .collect()
 }
 
-pub fn proc_header() -> String {
+fn proc_header() -> String {
     format!(
         "{:>8} {:>7} {:>6} {:>9}  NAME",
         "PID", "CPU", "MEM", "MEMORY"
     )
 }
 
-pub fn proc_line(p: &system::ProcStat) -> String {
+fn proc_line(p: &system::ProcStat) -> String {
     format!(
         "{:>8} {:>6.1}% {:>5.1}% {:>9}  {}",
         p.pid,
@@ -832,7 +831,7 @@ pub fn proc_line(p: &system::ProcStat) -> String {
 }
 
 /// The machine without its processes; also the TUI's System tab.
-pub fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) -> String {
+fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) -> String {
     let mut t = format!(
         "{}   {}   kernel {}   up {}\n",
         clean(&s.hostname),
@@ -975,23 +974,6 @@ fn io_cmd(ctx: &Ctx) -> Output {
     Output::new(text, json)
 }
 
-// ---- TUI palette -----------------------------------------------------------
-
-/// Shown by `:help` in the TUI.
-pub const HELP: &str = "\
-Type : then a command, then Enter. They take the same options as in a shell.
-  :doctor                 what is wrong, and what to do about it
-  :scan [path]            what is using space (Esc stops it)
-  :writers [path]         who is writing
-  :prune                  what is safe to delete
-  :prune --apply          delete it, after asking (or --id ID for one item)
-  :history [--since 7d]   how much each drive grew
-  :status                 drives; saves a snapshot for :history
-  :sys   :io   :smart     machine, drive speed, drive health
-  :clear   :q             close this panel, quit
-Keys: 1 drives, 2 system, 3 processes, j/k select a drive, r refresh,
-PgUp/PgDn scroll, Esc close or stop, q quit";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,7 +1072,7 @@ mod tests {
             .get_subcommands()
             .map(|c| c.get_name().to_string())
             .collect();
-        for (doc, prefix) in [(GUIDE, "nodewatch "), (HELP, ":")] {
+        for (doc, prefix) in [(GUIDE, "nodewatch ")] {
             for part in doc.split(prefix).skip(1) {
                 let word: String = part
                     .chars()
@@ -1102,8 +1084,7 @@ mod tests {
                 if word.is_empty() || !matches!(next, Some(' ' | '\n' | '`') | None) {
                     continue;
                 }
-                let ok = known.contains(&word) || ["clear", "q", "help"].contains(&word.as_str());
-                assert!(ok, "`{prefix}{word}` is not a command");
+                assert!(known.contains(&word), "`{prefix}{word}` is not a command");
             }
         }
     }

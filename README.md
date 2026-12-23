@@ -3,7 +3,7 @@
 **Know your machine.**
 
 Full-machine disk, CPU, RAM, process and hygiene monitor. One Rust binary,
-ratatui TUI, no shelling out for usage/inodes.
+no shelling out for usage/inodes.
 
 ## Install
 
@@ -32,7 +32,6 @@ nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 |---|---|
 | `nodewatch` | Short summary: problems, memory, CPU |
 | `nodewatch doctor` | What is wrong, and which command to run next. Exit 2 if critical, 1 if warnings |
-| `nodewatch watch` | Live dashboard: `1` drives, `2` system, `3` processes, `:` commands, `q` quit |
 | `nodewatch status` | All drives: space and inodes. Saves a snapshot for `history` |
 | `nodewatch scan [path]` | Biggest folders and files, by real disk use. `--by files` finds what uses up inodes |
 | `nodewatch writers [path]` | Which processes are writing, and space held by deleted files |
@@ -45,8 +44,7 @@ nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 | `nodewatch mcp` | MCP server for AI agents |
 | `nodewatch guide` | How an agent should use nodewatch |
 
-Every command takes `--json`. In the dashboard, press `:` and type any of these
-commands without leaving it.
+Every command takes `--json`.
 
 If something could not be measured, nodewatch says so. A scan that was cut
 short or could not read a folder marks its sizes as minimums.

@@ -87,33 +87,6 @@ pub fn shorten(s: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
-/// Break a line at spaces to fit `width`, indenting what follows.
-pub fn wrap(line: &str, width: usize) -> Vec<String> {
-    const INDENT: usize = 8;
-    if line.chars().count() <= width || width <= 2 * INDENT {
-        return vec![line.to_string()];
-    }
-    let mut out = Vec::new();
-    let mut rest: Vec<char> = line.chars().collect();
-    while rest.len() > width {
-        // Only break after some text, or the indent alone would be a line.
-        let text = rest.iter().position(|c| *c != ' ').unwrap_or(0);
-        let at = (text + 1..=width)
-            .rev()
-            .find(|i| rest[*i] == ' ')
-            .unwrap_or(width);
-        out.push(rest[..at].iter().collect());
-        let tail = rest[at..].iter().skip_while(|c| **c == ' ');
-        rest = std::iter::repeat_n(' ', INDENT)
-            .chain(tail.copied())
-            .collect();
-    }
-    if rest.iter().any(|c| *c != ' ') {
-        out.push(rest.into_iter().collect());
-    }
-    out
-}
-
 /// Keep the start of a long line.
 pub fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -157,18 +130,5 @@ mod tests {
         assert_eq!(clean("a\x1b[2Jb\nc"), "a\u{fffd}[2Jb\u{fffd}c");
         assert_eq!(gauge_header().chars().count(), 74);
         assert_eq!(Paint(false).bold("x"), "x");
-    }
-    #[test]
-    fn wrapping_keeps_every_word() {
-        assert_eq!(wrap("short", 20), ["short"]);
-        assert_eq!(
-            wrap("CRIT one two three four five", 20),
-            ["CRIT one two three", "        four five"]
-        );
-        let long = "x".repeat(70);
-        let got = wrap(&long, 20);
-        assert!(got.iter().all(|l| l.chars().count() <= 20));
-        assert_eq!(got.concat().matches('x').count(), 70);
-        assert_eq!(wrap(&" ".repeat(50), 20).len(), 1);
     }
 }

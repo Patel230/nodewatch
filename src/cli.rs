@@ -1,4 +1,4 @@
-//! The command line, also used by the `:` palette in the TUI.
+//! The command line. The MCP server also drives these commands.
 
 use crate::scan::By;
 use crate::system::ProcSort;
@@ -10,7 +10,6 @@ Examples:
   nodewatch doctor           What is wrong, and what to do about it
   nodewatch scan /home       What is using space here
   nodewatch prune            What is safe to delete (deletes nothing)
-  nodewatch watch            Live dashboard
 
 For scripts and AI agents:
   nodewatch report --json    Everything important in one answer
@@ -38,12 +37,6 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Cmd {
-    /// Live dashboard.
-    Watch {
-        /// Refresh interval in seconds.
-        #[arg(long, default_value_t = 3)]
-        interval: u64,
-    },
     /// Short summary: problems, memory, CPU. Same as no command.
     Report,
     /// What is wrong, and what to do about it. Exit 2 if critical, 1 if warnings.
@@ -210,7 +203,6 @@ mod tests {
             "nodewatch scan / --top 5 --files 5",
             "nodewatch history --last 3",
             "nodewatch sys --procs 5",
-            "nodewatch watch --interval 5",
         ] {
             assert!(parse(ok).is_ok(), "{ok}");
         }

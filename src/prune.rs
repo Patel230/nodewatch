@@ -222,7 +222,6 @@ pub fn select(cands: Vec<Candidate>, ids: &[String]) -> Result<Vec<Candidate>, S
 #[serde(rename_all = "lowercase")]
 pub enum Caller {
     Cli,
-    Tui,
     Mcp,
 }
 

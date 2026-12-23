@@ -18,8 +18,8 @@ CI also runs `cargo check` for macOS, Windows and aarch64 musl.
 ## Layout
 
 - `cli.rs` defines the commands. `commands.rs` runs them and returns text and
-  JSON. The CLI (`main.rs`), the TUI palette (`tui.rs`) and the MCP server
-  (`mcp.rs`) all call `commands::run`; put behaviour there, not in a caller.
+  JSON. The CLI (`main.rs`) and the MCP server (`mcp.rs`) both call
+  `commands::run`; put behaviour there, not in a caller.
 - `doctor.rs` judges readings that others take: `disk.rs`, `system.rs`,
   `smart.rs`. `scan.rs`, `writers.rs`, `state.rs` and `io.rs` answer one
   question each.
@@ -37,7 +37,7 @@ CI also runs `cargo check` for macOS, Windows and aarch64 musl.
   or leave it out.
 - `status`, `doctor`, `io` and `smart` print JSON arrays. Add fields; do not
   rename, remove or wrap them.
-- Nothing outside `main.rs` and `tui.rs` may print: stdout belongs to MCP
+- Nothing outside `main.rs` may print: stdout belongs to MCP
   messages in `nodewatch mcp`.
 - Pass file names through `render::clean` before showing them.
 - If a command changes, update `skills/nodewatch/SKILL.md`, `README.md` and

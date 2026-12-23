@@ -6,14 +6,12 @@ description = "Know your machine — full-machine disk, CPU, RAM, process and hy
 license = "MIT"
 homepage = "https://github.com/Patel230/nodewatch"
 repository = "https://github.com/Patel230/nodewatch"
-keywords = ["disk", "monitor", "tui", "system", "health"]
+keywords = ["disk", "monitor", "system", "health"]
 categories = ["command-line-utilities", "os"]
 exclude = [".github", "dist", "target", ".cargo"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-ratatui = "0.29"
-crossterm = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
