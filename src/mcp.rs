@@ -500,6 +500,29 @@ impl<W: Write + Send + 'static> Server<W> {
             ),
             "drive_health" => (Cmd::Smart, Some("drives")),
             "io_rates" => (Cmd::Io, Some("drives")),
+            "net_status" => (Cmd::Net, None),
+            "forecast" => {
+                // Least-squares forecast over all saved snapshots, plus
+                // 7-day median+MAD baselines. No new sampling: history
+                // written by report/status is the input.
+                let snaps = crate::state::load().map_err(|e| format!("{e:#}"))?;
+                let readings = crate::disk::readings().map_err(|e| format!("{e:#}"))?;
+                let stats: Vec<crate::disk::Stats> = readings
+                    .mounts
+                    .into_iter()
+                    .filter(|s| s.alias_of.is_none())
+                    .collect();
+                let now = crate::state::now_unix();
+                let forecasts = crate::state::forecast(&snaps, &stats, now);
+                let baselines = crate::state::baselines(&snaps, 7 * 86_400);
+                let v = json!({
+                    "schema_version": 1,
+                    "forecasts": forecasts,
+                    "baselines": baselines,
+                    "snapshots_available": snaps.len(),
+                });
+                return Ok(v);
+            }
             "list_cleanup" => (
                 Cmd::Prune {
                     apply: false,
@@ -868,6 +891,20 @@ fn tools(allow_prune: bool) -> Vec<Value> {
             "list_cleanup",
             "List what is safe to delete",
             "Regenerable caches and stale temporary folders that can be deleted safely, with size and consequence. Deletes nothing. bytes is null if the size is unknown. Can take a minute on a slow drive.",
+            json!({}),
+            &[],
+        ),
+        read(
+            "net_status",
+            "Network and services",
+            "Listening sockets (from /proc/net), failed systemd units and Docker containers. pid/process are null when the socket owner cannot be attributed without root. unavailable:true means no source could be read.",
+            json!({}),
+            &[],
+        ),
+        read(
+            "forecast",
+            "Disk forecasts and baselines",
+            "Least-squares days-until-full per drive (only when r² >= 0.85 over >= 3 snapshots spanning >= 6h), plus 7-day median and MAD baselines for load, CPU and memory. Empty forecasts mean not enough history yet — not that drives are safe.",
             json!({}),
             &[],
         ),

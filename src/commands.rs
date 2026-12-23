@@ -56,7 +56,7 @@ type Outcome = Result<Output, Failure>;
 pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
     match cmd {
         Cmd::Report => report(ctx),
-        Cmd::Doctor { all } => Ok(doctor_cmd(*all, ctx)),
+        Cmd::Doctor { all } => doctor_cmd(*all, ctx),
         Cmd::Status { no_record } => status(*no_record, ctx),
         Cmd::Scan {
             path,
@@ -90,8 +90,12 @@ pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
             let infos = smart::all();
             Ok(Output::new(smart::text(&infos), to_json(&infos)))
         }
+        Cmd::Net => {
+            let r = crate::net::report();
+            Ok(Output::new(crate::net::text(&r), to_json(&r)))
+        }
         Cmd::Guide => Ok(Output::new(GUIDE.into(), json!({ "guide": GUIDE }))),
-        Cmd::Mcp { .. } | Cmd::Completions { .. } => {
+        Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } => {
             Err(Failure::usage("this command only works from a shell"))
         }
     }
@@ -134,7 +138,16 @@ fn report(ctx: &Ctx) -> Outcome {
     let disks = disk::readings().map_err(|e| format!("{e:#}"));
     let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
     let now = system::activity(5, system::ProcSort::Cpu);
-    let checks = doctor::check(&doctor::Thresholds::default(), &disks, &sys, &smart::all());
+    let baselines = crate::state::baselines(&crate::state::load().unwrap_or_default(), 7 * 86_400);
+    let net = crate::net::report();
+    let checks = doctor::check_with_baselines(
+        &doctor::Thresholds::default(),
+        &disks,
+        &sys,
+        &smart::all(),
+        &net,
+        Some(&baselines),
+    );
     let disks = disks.unwrap_or_default().mounts;
     let by = |want: &dyn Fn(&Check) -> bool| -> Vec<&Check> {
         checks.iter().filter(|c| want(c)).collect()
@@ -178,38 +191,63 @@ fn report(ctx: &Ctx) -> Outcome {
 
     let ts = state::now_unix();
     let json = json!({
-        "schema_version": SCHEMA,
-        "time": when::rfc3339(ts),
-        "overall": doctor::overall(&checks),
-        "problems": problems,
-        "not_checked": unknown,
-        "checks_ok": doctor::count(&checks, Severity::Ok),
-        "host": sys.as_ref().ok().map(|s| json!({
-            "hostname": s.hostname,
-            "os": s.os,
-            "kernel": s.kernel,
-            "uptime_secs": s.uptime_secs,
-        })),
-        "cpu": sys.as_ref().ok().map(|s| json!({
-            "threads": s.cpu.threads,
-            "usage_now_pct": now.cpu_pct.map(round1),
-            "load_1_5_15_min": cfg!(unix).then_some(s.load),
-        })),
-        "memory": sys.as_ref().ok().map(|s| json!({
-            "total_bytes": s.mem.total,
-            "available_bytes": s.mem.available,
-            "swap_total_bytes": s.swap.total,
-            "swap_used_bytes": s.swap.used,
-        })),
-        "drives": disks
-            .iter()
-            .filter(|s| s.alias_of.is_none())
-            .map(|s| drive_json(s, &disks))
-            .collect::<Vec<_>>(),
+                "schema_version": SCHEMA,
+                "time": when::rfc3339(ts),
+                "overall": doctor::overall(&checks),
+                "problems": problems,
+                "not_checked": unknown,
+                "checks_ok": doctor::count(&checks, Severity::Ok),
+                "host": sys.as_ref().ok().map(|s| json!({
+                    "hostname": s.hostname,
+                    "os": s.os,
+                    "kernel": s.kernel,
+                    "uptime_secs": s.uptime_secs,
+                })),
+                "cpu": sys.as_ref().ok().map(|s| json!({
+                    "threads": s.cpu.threads,
+                    "usage_now_pct": now.cpu_pct.map(round1),
+                    "load_1_5_15_min": cfg!(unix).then_some(s.load),
+                })),
+                "memory": sys.as_ref().ok().map(|s| json!({
+                    "total_bytes": s.mem.total,
+                    "available_bytes": s.mem.available,
+                    "swap_total_bytes": s.swap.total,
+                    "swap_used_bytes": s.swap.used,
+                })),
+            "drives": disks
+                .iter()
+                .filter(|s| s.alias_of.is_none())
+                .map(|s| drive_json(s, &disks))
+                .collect::<Vec<_>>(),
         "busiest_processes": procs_json(&now.procs, false),
+        // Summary only: the full listener table lives in `nodewatch net`.
+        "network": {
+            "listeners": net.listeners.len(),
+            "failed_units": net.failed_units,
+            "containers_up": net.containers.iter().filter(|c| c.status.starts_with("Up")).count(),
+            "containers_total": net.containers.len(),
+        },
     });
     let mut out = Output::new(text, json);
-    out.warning = not_saved(state::record_if_due(&disks));
+    // Carry machine readings so baselines can be built over time.
+    let machine = state::MachineReading {
+        load1: sys.as_ref().ok().map(|s| s.load[0]),
+        cpu_pct: now.cpu_pct,
+        mem_used_pct: sys.as_ref().ok().map(|s| {
+            if s.mem.total > 0 {
+                100.0 * (s.mem.total - s.mem.available) as f64 / s.mem.total as f64
+            } else {
+                0.0
+            }
+        }),
+        temps: sys
+            .as_ref()
+            .ok()
+            .map(|s| s.temps.clone())
+            .unwrap_or_default(),
+        top_procs: now.procs.iter().take(5).map(|p| p.name.clone()).collect(),
+    };
+    out.warning = not_saved(state::record_if_due_with(&disks, &machine));
     Ok(out)
 }
 
@@ -255,8 +293,19 @@ fn check_line(c: &Check, p: Paint) -> String {
     )
 }
 
-fn doctor_cmd(all: bool, ctx: &Ctx) -> Output {
-    let checks = doctor::run(doctor::Thresholds::default());
+fn doctor_cmd(all: bool, ctx: &Ctx) -> Outcome {
+    let disks = disk::readings().map_err(|e| format!("{e:#}"));
+    let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
+    let baselines = crate::state::baselines(&crate::state::load().unwrap_or_default(), 7 * 86_400);
+    let net = crate::net::report();
+    let checks = doctor::check_with_baselines(
+        &doctor::Thresholds::default(),
+        &disks,
+        &sys,
+        &smart::all(),
+        &net,
+        Some(&baselines),
+    );
     let p = ctx.paint;
     let mut text = summary_line(&checks, p) + "\n";
     for c in checks.iter().filter(|c| c.severity != Severity::Ok) {
@@ -284,10 +333,10 @@ fn doctor_cmd(all: bool, ctx: &Ctx) -> Output {
             p.dim("Checks that passed: nodewatch doctor --all")
         );
     }
-    Output {
+    Ok(Output {
         exit: doctor::exit_code(&checks),
         ..Output::new(text, to_json(&checks))
-    }
+    })
 }
 
 // ---- status ----------------------------------------------------------------
@@ -323,7 +372,20 @@ fn status(no_record: bool, ctx: &Ctx) -> Outcome {
         .collect();
     let mut out = Output::new(text, json);
     if !no_record {
-        out.warning = not_saved(state::append_snapshot(&state::Snapshot::now(&stats)));
+        // Carry machine readings so baselines accumulate from `status`
+        // runs too, not only from `report`.
+        let machine = SystemInfo::load_all()
+            .map(|s| state::MachineReading {
+                load1: Some(s.load[0]),
+                cpu_pct: None,
+                mem_used_pct: Some(s.mem_used_pct()),
+                temps: s.temps,
+                top_procs: Vec::new(),
+            })
+            .unwrap_or_default();
+        out.warning = not_saved(state::append_snapshot(&state::Snapshot::with_machine(
+            &stats, &machine,
+        )));
     }
     if !failed.is_empty() {
         // The JSON is an array of drives that were read, so this goes beside it.
@@ -725,6 +787,8 @@ fn history(since: &str, last: Option<usize>) -> Outcome {
     // Say so if the nearest snapshot is not really from the time asked about.
     let close = age.abs_diff(secs) <= secs / 4;
     let changes = state::growth(base, &stats, now);
+    // Least-squares forecast over every snapshot, not just the baseline.
+    let forecasts = state::forecast(&snaps, &stats, now);
 
     let mut text = format!(
         "Change since {} ({} ago)\n",
@@ -749,6 +813,24 @@ fn history(since: &str, last: Option<usize>) -> Outcome {
                 };
                 let _ = writeln!(text, "  {mount:<24} {:>10}{full}", fmt_signed_delta(d));
             }
+        }
+    }
+    if !forecasts.is_empty() {
+        let _ = writeln!(text);
+        let _ = writeln!(
+            text,
+            "Forecast (least-squares over {} snapshots):",
+            snaps.len()
+        );
+        for f in &forecasts {
+            let _ = writeln!(
+                text,
+                "  {:<24} {:.1} GiB/day, r² {:.2} — full in ~{:.0} days",
+                clean(&f.mountpoint),
+                f.bytes_per_day / (1024.0 * 1024.0 * 1024.0),
+                f.r_squared,
+                f.days_until_full.unwrap_or(0.0)
+            );
         }
     }
     // Second mounts are in snapshots too, so compare with every mount.
@@ -780,6 +862,7 @@ fn history(since: &str, last: Option<usize>) -> Outcome {
             "matches_request": close,
         },
         "changes": changes,
+        "forecasts": forecasts,
         "not_mounted_now": missing,
         "could_not_be_read": unread,
         "snapshots_available": snaps.len(),

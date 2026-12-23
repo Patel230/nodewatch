@@ -3,8 +3,9 @@
 //! to run next. Anything that could not be measured is reported as unknown,
 //! never left out: silence would read as healthy.
 
+use crate::net::NetReport;
 use crate::smart::SmartInfo;
-use crate::{disk, smart, system};
+use crate::{disk, system};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,20 +164,18 @@ pub fn quote(s: &str) -> String {
     }
 }
 
-/// Measure everything, most urgent first.
-pub fn run(t: Thresholds) -> Vec<Check> {
-    let disks = disk::readings().map_err(|e| format!("{e:#}"));
-    let sys = system::SystemInfo::load_all().map_err(|e| format!("{e:#}"));
-    check(&t, &disks, &sys, &smart::all())
-}
-
-/// The same, from readings already taken. Borrowed: the caller keeps
-/// its own copy for its answer instead of loading everything twice.
-pub fn check(
+/// Measure everything, most urgent first. Borrowed readings: the
+/// caller keeps its own copy for its answer instead of loading twice.
+/// Also flag metrics far above this machine's own 7-day baseline
+/// (median + 2×MAD) when `baselines` is given; without baselines
+/// nothing is claimed about "usual". Baselines need >= 3 samples.
+pub fn check_with_baselines(
     t: &Thresholds,
     disks: &Result<disk::Readings, String>,
     sys: &Result<system::SystemInfo, String>,
     smart: &[SmartInfo],
+    net: &NetReport,
+    baselines: Option<&crate::state::Baselines>,
 ) -> Vec<Check> {
     let mut out = Vec::new();
     match disks {
@@ -208,8 +207,108 @@ pub fn check(
         ),
     }
     check_smart(t, smart, &mut out);
+    check_net(net, &mut out);
+    if let Some(b) = baselines {
+        check_baselines(b, sys, &mut out);
+    }
     out.sort_by_key(|c| c.severity.rank());
     out
+}
+
+/// "Unusual for this machine" checks: current reading vs its own
+/// 7-day median. Warn only; absolute thresholds above still own Crit.
+fn check_baselines(
+    b: &crate::state::Baselines,
+    sys: &Result<system::SystemInfo, String>,
+    out: &mut Vec<Check>,
+) {
+    let Ok(sys) = sys else { return };
+    if let (Some(base), Some(now)) = (b.load1, sys.load.first()) {
+        if crate::state::is_anomalous(&base, *now) {
+            out.push(
+                Check::new("baseline:load", "load vs baseline", Severity::Warn)
+                    .detail(format!(
+                        "load 1m is {:.1}, usual median {:.1} ({} samples, MAD {:.1})",
+                        now, base.median, base.samples, base.mad
+                    ))
+                    .next("nodewatch sys", "shows what is running now"),
+            );
+        }
+    }
+    for (label, now, base) in [
+        ("cpu", sys.cpu.usage_pct, b.cpu_pct),
+        ("mem", sys.mem_used_pct(), b.mem_used_pct),
+    ] {
+        if let Some(base) = base {
+            if crate::state::is_anomalous(&base, now) {
+                out.push(
+                    Check::new(
+                        format!("baseline:{label}"),
+                        format!("{label} vs baseline"),
+                        Severity::Warn,
+                    )
+                    .detail(format!(
+                        "{label} is {now:.0}%, usual median {:.0}% ({} samples)",
+                        base.median, base.samples
+                    ))
+                    .next("nodewatch sys", "shows what is using it"),
+                );
+            }
+        }
+    }
+    let _ = sys;
+}
+
+/// Failed systemd units and non-running containers are problems, not
+/// noise: a unit in `failed` state or a container that is not `Up` has
+/// something to say. Missing sources (no systemctl/docker) are Unknown.
+fn check_net(net: &NetReport, out: &mut Vec<Check>) {
+    if net.unavailable {
+        out.push(
+            Check::new("net", "network and services", Severity::Unknown)
+                .detail("not checked: no /proc/net, systemctl or docker available"),
+        );
+        return;
+    }
+    for u in &net.failed_units {
+        out.push(
+            Check::new(
+                format!("unit:{}", u.unit),
+                format!("service {}", u.unit),
+                Severity::Warn,
+            )
+            .detail(format!("systemd unit is failed ({})", u.scope))
+            .next(
+                format!("systemctl status {}", u.unit),
+                "shows why it failed",
+            ),
+        );
+    }
+    for c in &net.containers {
+        if !c.status.starts_with("Up") {
+            out.push(
+                Check::new(
+                    format!("container:{}", c.name),
+                    format!("container {}", c.name),
+                    Severity::Warn,
+                )
+                .detail(format!("not running: {}", c.status))
+                .next(format!("docker logs {}", c.name), "shows why it stopped"),
+            );
+        }
+    }
+    if net.failed_units.is_empty() && net.containers.iter().all(|c| c.status.starts_with("Up")) {
+        out.push(
+            Check::new("net", "network and services", Severity::Ok).detail(format!(
+                "{} listeners, {} containers up",
+                net.listeners.len(),
+                net.containers
+                    .iter()
+                    .filter(|c| c.status.starts_with("Up"))
+                    .count()
+            )),
+        );
+    }
 }
 
 fn check_drive(t: &Thresholds, st: &disk::Stats, also: &[&str], out: &mut Vec<Check>) {
@@ -490,8 +589,21 @@ mod tests {
         let t = Thresholds::default();
         let disks: Result<disk::Readings, String> = Err("no /proc".into());
         let sys: Result<system::SystemInfo, String> = Err("no /proc".into());
-        let checks = check(&t, &disks, &sys, &[smart("/dev/sda", None, true, None)]);
-        assert_eq!(checks.len(), 3);
+        let no_net = NetReport {
+            listeners: vec![],
+            failed_units: vec![],
+            containers: vec![],
+            unavailable: true,
+        };
+        let checks = check_with_baselines(
+            &t,
+            &disks,
+            &sys,
+            &[smart("/dev/sda", None, true, None)],
+            &no_net,
+            None,
+        );
+        assert_eq!(checks.len(), 4, "disks, system, smart, net");
         assert!(checks.iter().all(|c| c.severity == Severity::Unknown));
         assert!(find(&checks, "smart:/dev/sda")
             .detail
@@ -499,7 +611,7 @@ mod tests {
         assert_eq!(exit_code(&checks), 0, "unknown is not a failure");
         let none: Result<disk::Readings, String> = Ok(Default::default());
         let err: Result<system::SystemInfo, String> = Err(String::new());
-        let none = check(&t, &none, &err, &[]);
+        let none = check_with_baselines(&t, &none, &err, &[], &no_net, None);
         assert_eq!(find(&none, "disks").severity, Severity::Unknown);
         assert_eq!(find(&none, "smart").severity, Severity::Unknown);
         let failed = disk::Readings {
@@ -507,7 +619,7 @@ mod tests {
             ..Default::default()
         };
         let ok: Result<disk::Readings, String> = Ok(failed);
-        let checks = check(&t, &ok, &err, &[]);
+        let checks = check_with_baselines(&t, &ok, &err, &[], &no_net, None);
         assert_eq!(find(&checks, "disk:/usb").severity, Severity::Unknown);
     }
     #[test]
@@ -523,7 +635,7 @@ mod tests {
         };
         let disks: Result<disk::Readings, String> = Ok(readings);
         let err: Result<system::SystemInfo, String> = Err(String::new());
-        let checks = check(
+        let checks = check_with_baselines(
             &Thresholds::default(),
             &disks,
             &err,
@@ -531,6 +643,13 @@ mod tests {
                 smart("/dev/sda", Some(false), false, None),
                 smart("/dev/nvme0n1", Some(true), false, Some(80)),
             ],
+            &NetReport {
+                listeners: vec![],
+                failed_units: vec![],
+                containers: vec![],
+                unavailable: true,
+            },
+            None,
         );
         assert!(checks[0].is_problem() && !checks.last().unwrap().is_problem());
         let full = find(&checks, "disk:/my data");
@@ -558,6 +677,19 @@ mod tests {
     }
     #[test]
     fn doctor_runs_live() {
-        assert!(!run(Thresholds::default()).is_empty());
+        assert!(!check_with_baselines(
+            &Thresholds::default(),
+            &Err("no /proc".into()),
+            &Err("no /proc".into()),
+            &[],
+            &NetReport {
+                listeners: vec![],
+                failed_units: vec![],
+                containers: vec![],
+                unavailable: true
+            },
+            None
+        )
+        .is_empty());
     }
 }

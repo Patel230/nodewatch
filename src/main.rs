@@ -5,6 +5,7 @@ mod doctor;
 mod failure;
 mod io;
 mod mcp;
+mod net;
 mod prune;
 mod redact;
 mod render;
@@ -123,6 +124,59 @@ fn text_only(text: String) -> Output {
     }
 }
 
+/// Stream one report per interval as JSON Lines (or short text lines).
+/// Stops on Ctrl-C or after `count` samples (0 = until interrupted).
+fn watch(interval: u64, count: usize, json: bool) -> Result<Output, Failure> {
+    stop::on_interrupt();
+    let interval = Duration::from_secs(interval.max(1));
+    let mut done = 0usize;
+    loop {
+        let ctx = Ctx {
+            paint: Paint(false),
+            json,
+            cancel: stop::flag(),
+            progress: &Progress::default(),
+        };
+        match commands::run(&Cmd::Report, &ctx) {
+            Ok(out) => {
+                if json {
+                    let mut line =
+                        serde_json::to_string(&out.json).unwrap_or_else(|_| "{}".to_string());
+                    line = escape_controls(&line);
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{line}");
+                    let _ = stdout.flush();
+                } else {
+                    emit(&out.text);
+                }
+            }
+            Err(f) => {
+                // Keep streaming: one bad sample must not end the watch.
+                if json {
+                    let mut line = serde_json::json!({ "error": f }).to_string();
+                    line = escape_controls(&line);
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{line}");
+                    let _ = stdout.flush();
+                } else {
+                    note(&format!("nodewatch: {}", f.message));
+                }
+            }
+        }
+        done += 1;
+        if count > 0 && done >= count {
+            break;
+        }
+        if stop::requested() {
+            break;
+        }
+        std::thread::sleep(interval);
+    }
+    let mut out = text_only(String::new());
+    out.raw = true;
+    Ok(out)
+}
+
 fn run(cli: Cli) -> Result<Output, Failure> {
     match cli.cmd.unwrap_or(Cmd::Report) {
         Cmd::Mcp { allow_prune } => {
@@ -148,6 +202,7 @@ fn run(cli: Cli) -> Result<Output, Failure> {
                 raw: true,
             })
         }
+        Cmd::Watch { interval, count } => watch(interval, count, cli.json),
         Cmd::Prune {
             apply: true,
             ids,

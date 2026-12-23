@@ -11,6 +11,17 @@ use std::collections::HashMap;
 use std::fs;
 use std::time::{Duration, Instant};
 
+impl SystemInfo {
+    /// Percent of memory used, by `total - available` (the df-style view).
+    pub fn mem_used_pct(&self) -> f64 {
+        if self.mem.total > 0 {
+            100.0 * (self.mem.total - self.mem.available) as f64 / self.mem.total as f64
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemInfo {
     pub hostname: String,

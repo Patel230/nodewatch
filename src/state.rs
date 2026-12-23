@@ -15,6 +15,28 @@ use std::path::PathBuf;
 pub struct Snapshot {
     pub ts: i64,
     pub mounts: Vec<MountStat>,
+    /// Machine readings at snapshot time, for baselines. Additive:
+    /// old lines without them still parse (serde defaults).
+    #[serde(default)]
+    pub load1: Option<f64>,
+    #[serde(default)]
+    pub cpu_pct: Option<f64>,
+    #[serde(default)]
+    pub mem_used_pct: Option<f64>,
+    #[serde(default)]
+    pub temps: Vec<(String, f64)>,
+    /// Top process names by CPU at snapshot time.
+    #[serde(default)]
+    pub top_procs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MachineReading {
+    pub load1: Option<f64>,
+    pub cpu_pct: Option<f64>,
+    pub mem_used_pct: Option<f64>,
+    pub temps: Vec<(String, f64)>,
+    pub top_procs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,7 +50,7 @@ pub struct MountStat {
 }
 
 impl Snapshot {
-    pub fn now(stats: &[Stats]) -> Self {
+    pub fn with_machine(stats: &[Stats], m: &MachineReading) -> Self {
         Self {
             ts: now_unix(),
             mounts: stats
@@ -42,6 +64,11 @@ impl Snapshot {
                     inodes: s.inodes,
                 })
                 .collect(),
+            load1: m.load1,
+            cpu_pct: m.cpu_pct,
+            mem_used_pct: m.mem_used_pct,
+            temps: m.temps.clone(),
+            top_procs: m.top_procs.clone(),
         }
     }
 }
@@ -173,9 +200,14 @@ pub fn baseline(snaps: &[Snapshot], secs: i64, now: i64) -> Option<&Snapshot> {
 /// has something to compare with even if nobody runs `status`.
 /// Only the tail of the file is read: a recent snapshot sits there.
 pub fn record_if_due(stats: &[Stats]) -> Result<()> {
+    record_if_due_with(stats, &MachineReading::default())
+}
+
+/// As `record_if_due`, carrying machine readings for baselines.
+pub fn record_if_due_with(stats: &[Stats], m: &MachineReading) -> Result<()> {
     let now = now_unix();
     if !stats.is_empty() && !recent_snapshot()?.is_some_and(|ts| (0..3600).contains(&(now - ts))) {
-        append_snapshot(&Snapshot::now(stats))?;
+        append_snapshot(&Snapshot::with_machine(stats, m))?;
     }
     Ok(())
 }
@@ -227,6 +259,175 @@ pub struct Change {
     pub bytes_per_day: Option<i64>,
     pub days_until_full: Option<f64>,
     pub note: Option<&'static str>,
+}
+
+/// Per-metric 7-day baselines, built from snapshots. Each field is None
+/// when the history holds fewer than 3 samples for it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Baselines {
+    pub load1: Option<Baseline>,
+    pub cpu_pct: Option<Baseline>,
+    pub mem_used_pct: Option<Baseline>,
+    pub window_secs: i64,
+}
+
+/// Baselines from snapshots in the last `window_secs` (default 7 days).
+/// Old snapshots without machine readings contribute nothing.
+pub fn baselines(snaps: &[Snapshot], window_secs: i64) -> Baselines {
+    let now = now_unix();
+    let window: Vec<&Snapshot> = snaps.iter().filter(|s| now - s.ts <= window_secs).collect();
+    let collect = |get: &dyn Fn(&Snapshot) -> Option<f64>| -> Option<Baseline> {
+        let vals: Vec<f64> = window.iter().filter_map(|s| get(s)).collect();
+        baseline_of(&vals, window_secs)
+    };
+    Baselines {
+        load1: collect(&|s| s.load1),
+        cpu_pct: collect(&|s| s.cpu_pct),
+        mem_used_pct: collect(&|s| s.mem_used_pct),
+        window_secs,
+    }
+}
+
+/// Robust baseline for one metric over the last `window_secs`: median and
+/// median absolute deviation. None with fewer than 3 samples, or when the
+/// window holds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Baseline {
+    pub median: f64,
+    pub mad: f64,
+    pub samples: usize,
+    pub window_secs: i64,
+}
+
+pub fn baseline_of(values: &[f64], window_secs: i64) -> Option<Baseline> {
+    if values.len() < 3 {
+        return None;
+    }
+    let mut sorted: Vec<f64> = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = |v: &[f64]| -> f64 {
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    };
+    let med = median(&sorted);
+    let mut dev: Vec<f64> = sorted.iter().map(|v| (v - med).abs()).collect();
+    dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(Baseline {
+        median: med,
+        mad: median(&dev),
+        samples: values.len(),
+        window_secs,
+    })
+}
+
+/// True when `now` is above the baseline by more than 2 MADs (or 25%
+/// when the spread is zero, so a perfectly steady metric still flags).
+pub fn is_anomalous(b: &Baseline, now: f64) -> bool {
+    if b.mad > 0.0 {
+        now > b.median + 2.0 * b.mad
+    } else {
+        now > b.median * 1.25 + 1e-9
+    }
+}
+
+/// Least-squares fit of `used` against time for one mount over all
+/// snapshots. Returns slope (bytes/day) and r²; only trustworthy with
+/// at least 3 points spanning at least 6h. Mirrors argus/mydiskisfull practice:
+/// A forecast without a fit quality is a guess.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Trend {
+    pub bytes_per_day: f64,
+    pub r_squared: f64,
+    pub samples: usize,
+    pub span_secs: i64,
+}
+
+pub fn trend(snaps: &[Snapshot], mountpoint: &str) -> Option<Trend> {
+    let pts: Vec<(f64, f64)> = snaps
+        .iter()
+        .filter_map(|s| {
+            s.mounts
+                .iter()
+                .find(|m| m.mountpoint == mountpoint)
+                .map(|m| (s.ts as f64, m.used as f64))
+        })
+        .collect();
+    if pts.len() < 3 {
+        return None;
+    }
+    let span = pts.last().unwrap().0 - pts.first().unwrap().0;
+    if span < 6.0 * 3600.0 {
+        return None;
+    }
+    let n = pts.len() as f64;
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
+    if sxx == 0.0 {
+        return None;
+    }
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let slope = sxy / sxx;
+    let intercept = my - slope * mx;
+    let ss_tot: f64 = pts.iter().map(|p| (p.1 - my) * (p.1 - my)).sum();
+    let ss_res: f64 = pts
+        .iter()
+        .map(|p| {
+            let pred = slope * p.0 + intercept;
+            (p.1 - pred) * (p.1 - pred)
+        })
+        .sum();
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - ss_res / ss_tot
+    } else {
+        1.0
+    };
+    Some(Trend {
+        bytes_per_day: slope * 86_400.0,
+        r_squared,
+        samples: pts.len(),
+        span_secs: span as i64,
+    })
+}
+
+/// Forecast for a drive now: needs a positive, well-fitting trend
+/// (r² >= 0.85, as mydiskisfull requires) and a current reading.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Forecast {
+    pub mountpoint: String,
+    pub bytes_per_day: f64,
+    pub r_squared: f64,
+    pub samples: usize,
+    pub days_until_full: Option<f64>,
+}
+
+pub fn forecast(snaps: &[Snapshot], now: &[Stats], ts: i64) -> Vec<Forecast> {
+    // The current reading belongs in the fit: a snapshot saved an hour
+    // ago is not the present.
+    let mut all: Vec<Snapshot> = snaps.to_vec();
+    all.push(Snapshot::with_machine(now, &MachineReading::default()));
+    if let Some(last) = all.last_mut() {
+        last.ts = ts;
+    }
+    now.iter()
+        .filter_map(|s| {
+            let t = trend(&all, &s.mount.mountpoint)?;
+            if t.r_squared < 0.85 || t.bytes_per_day <= 0.0 {
+                return None;
+            }
+            Some(Forecast {
+                mountpoint: s.mount.mountpoint.clone(),
+                bytes_per_day: t.bytes_per_day,
+                r_squared: t.r_squared,
+                samples: t.samples,
+                days_until_full: Some(s.avail as f64 / t.bytes_per_day),
+            })
+        })
+        .collect()
 }
 
 /// A trend over less than this says little about tomorrow.
@@ -292,7 +493,7 @@ mod tests {
     fn at(ts: i64, stats: &[Stats]) -> Snapshot {
         Snapshot {
             ts,
-            ..Snapshot::now(stats)
+            ..Snapshot::with_machine(stats, &MachineReading::default())
         }
     }
 
@@ -325,6 +526,47 @@ mod tests {
         assert_eq!(g[0].used_delta_bytes, Some(-5));
         assert_eq!(g[0].days_until_full, None);
     }
+    #[test]
+    fn baseline_median_and_mad() {
+        let b = baseline_of(&[1.0, 2.0, 3.0, 4.0, 5.0], 7 * 86_400).unwrap();
+        assert_eq!((b.median, b.mad, b.samples), (3.0, 1.0, 5));
+        assert!(is_anomalous(&b, 6.0), "3 + 2*1");
+        assert!(!is_anomalous(&b, 5.0), "at the fence, not above it");
+        assert!(baseline_of(&[1.0, 2.0], 60).is_none(), "too few samples");
+        // Zero spread: fall back to a 25% rise.
+        let flat = baseline_of(&[10.0, 10.0, 10.0], 60).unwrap();
+        assert!(is_anomalous(&flat, 13.0) && !is_anomalous(&flat, 12.0));
+    }
+
+    #[test]
+    fn trend_and_forecast_need_a_fit() {
+        let mk = |ts: i64, used: u64| Snapshot {
+            ts,
+            mounts: vec![MountStat {
+                device: "d".into(),
+                mountpoint: "/x".into(),
+                size: 100,
+                used,
+                inodes_used: 0,
+                inodes: 0,
+            }],
+            ..Snapshot::with_machine(&[], &MachineReading::default())
+        };
+        let snaps: Vec<_> = (0..5i64)
+            .map(|i| mk(i * 86_400, 10 + i as u64 * 10))
+            .collect();
+        let t = trend(&snaps, "/x").unwrap();
+        assert!((t.bytes_per_day - 10.0).abs() < 1e-9, "10/day");
+        assert!(t.r_squared > 0.99, "linear");
+        // Noisy, flat data must not forecast.
+        let flat: Vec<_> = (0..4i64).map(|i| mk(i * 86_400, 10)).collect();
+        assert!(forecast(&flat, &[stats("/x", 10, 90)], 4 * 86_400).is_empty());
+        // A real forecast: 10/day, 90 free -> 9 days.
+        let f = forecast(&snaps, &[stats("/x", 60, 90)], 5 * 86_400);
+        assert_eq!(f.len(), 1);
+        assert!((f[0].days_until_full.unwrap() - 9.0).abs() < 1e-9);
+    }
+
     #[test]
     fn baseline_is_old_enough() {
         const H: i64 = 3600;

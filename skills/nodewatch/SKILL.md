@@ -21,8 +21,10 @@ anything.
 | What is using space? | `nodewatch scan /path --json --timeout 60` |
 | What is using up inodes? | `nodewatch scan /path --by files --json` |
 | Who is writing? | `nodewatch writers /path --json` |
-| Did it grow? | `nodewatch history --since 24h --json` |
+| Did it grow? | `nodewatch history --since 24h --json` (`forecasts` is least-squares, r²-gated) |
 | What is slow? | `nodewatch sys --json` and `nodewatch io --json` |
+| What listens / what failed? | `nodewatch net --json` |
+| Stream health over time? | `nodewatch watch --interval 10 --count 3 --json` |
 | Are the drives healthy? | `sudo nodewatch smart --json` |
 | What is safe to delete? | `nodewatch prune --json` |
 
@@ -73,3 +75,8 @@ With `--json`, errors are one JSON object on stderr:
 
 `history` compares with snapshots. `report` and `history` save one at most once
 an hour; `status` saves one every time, unless given `--no-record`.
+Snapshots now also carry load, CPU, memory and temperatures, so `doctor`
+can flag readings that are unusual for this machine's own 7-day baseline
+(median + 2×MAD), not just absolute thresholds. `net` reads `/proc/net`
+directly; systemd and Docker state need those tools installed and are
+reported as unknown when they are not.

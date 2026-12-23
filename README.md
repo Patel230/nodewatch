@@ -39,12 +39,17 @@ nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 | `nodewatch prune` | What is safe to delete. Deletes nothing without `--apply` |
 | `nodewatch sys` | CPU, memory, drives, temperatures, busiest processes |
 | `nodewatch io` | Read and write speed of each drive |
+| `nodewatch net` | Listening sockets, failed systemd units and containers |
+| `nodewatch watch` | Stream one report per interval (JSONL with `--json`, until Ctrl-C) |
 | `nodewatch smart` | Drive health from `smartctl` (most drives need `sudo`; wear is NVMe only) |
 | `nodewatch report` | The summary; with `--json`, one complete answer for agents |
 | `nodewatch mcp` | MCP server for AI agents |
 | `nodewatch guide` | How an agent should use nodewatch |
 
-Every command takes `--json`.
+Every command takes `--json`. `nodewatch history` forecasts days-until-full
+from a least-squares fit over all saved snapshots (only when the fit is good
+enough: r² ≥ 0.85), and `doctor` flags load/CPU/memory that are unusual for
+*this* machine against its 7-day median + 2×MAD baseline.
 
 If something could not be measured, nodewatch says so. A scan that was cut
 short or could not read a folder marks its sizes as minimums.

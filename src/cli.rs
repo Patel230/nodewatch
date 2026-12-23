@@ -143,6 +143,21 @@ for. `nodewatch status` saves one each time; for a steady record, use cron:
     Io,
     /// Drive health from SMART. Most drives need root: sudo nodewatch smart
     Smart,
+    /// Listening sockets, failed systemd units and containers.
+    Net,
+    /// Stream one JSON object per interval until interrupted.
+    #[command(after_help = "\
+Prints one JSON object per interval on stdout, for agents and log pipelines.
+With --json it is one object per line; without --json it prints a short
+text line per interval. Ctrl-C stops it.")]
+    Watch {
+        /// Seconds between samples.
+        #[arg(long, default_value_t = 10)]
+        interval: u64,
+        /// Stop after this many samples; 0 means run until interrupted.
+        #[arg(long, default_value_t = 0)]
+        count: usize,
+    },
     /// MCP server on stdin/stdout, for AI agents. Read-only by default.
     #[command(after_help = "\
 Add it to Claude Code:
