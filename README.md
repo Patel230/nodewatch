@@ -30,48 +30,97 @@ nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 
 | Command | What it does |
 |---|---|
-| `nodewatch watch` | Interactive TUI — `1` disks · `2` system · `3` processes, `:` command palette, `q` quit |
-| `nodewatch status` | All drives: usage gauges + inodes; appends a history snapshot |
-| `nodewatch sys` | Full machine: CPU, RAM, swap, devices, temps, disk IO, top processes |
-| `nodewatch scan [mount]` | Top dirs + biggest files (default: every drive) |
-| `nodewatch writers [mount]` | Processes with open files — find what's growing a drive |
-| `nodewatch prune` | Safe cleanup candidates (dry-run by default) |
-| `nodewatch prune --apply` | Delete the allowlist only (never source, `.git`, or `node_modules`) |
-| `nodewatch smart` | SMART health via `smartctl -H -j` (needs root for most drives) |
-| `nodewatch doctor` | Threshold alerts: disk/inode/temp/swap/load/wear. Exit 2 on crit, 1 on warn |
-| `nodewatch io` | Live read/write KiB/s per device (1s sample) |
-| `nodewatch history` | Growth since previous snapshot |
-| `nodewatch completions <shell>` | bash / zsh / fish / powershell / elvish |
+| `nodewatch` | Short summary: problems, memory, CPU |
+| `nodewatch doctor` | What is wrong, and which command to run next. Exit 2 if critical, 1 if warnings |
+| `nodewatch watch` | Live dashboard: `1` drives, `2` system, `3` processes, `:` commands, `q` quit |
+| `nodewatch status` | All drives: space and inodes. Saves a snapshot for `history` |
+| `nodewatch scan [path]` | Biggest folders and files, by real disk use. `--by files` finds what uses up inodes |
+| `nodewatch writers [path]` | Which processes are writing, and space held by deleted files |
+| `nodewatch history` | How much each drive grew. `--since 7d` picks the period |
+| `nodewatch prune` | What is safe to delete. Deletes nothing without `--apply` |
+| `nodewatch sys` | CPU, memory, drives, temperatures, busiest processes |
+| `nodewatch io` | Read and write speed of each drive |
+| `nodewatch smart` | Drive health from `smartctl` (most drives need `sudo`; wear is NVMe only) |
+| `nodewatch report` | The summary; with `--json`, one complete answer for agents |
+| `nodewatch mcp` | MCP server for AI agents |
+| `nodewatch guide` | How an agent should use nodewatch |
 
-Most commands accept `--json` (`status`, `sys`, `smart`, `doctor`, `io`).
+Every command takes `--json`. In the dashboard, press `:` and type any of these
+commands without leaving it.
 
-### TUI command palette
+If something could not be measured, nodewatch says so. A scan that was cut
+short or could not read a folder marks its sizes as minimums.
 
-Inside `watch`, press `:` and run any subcommand without leaving the dashboard:
+## For AI agents
 
+**Over MCP.** The server runs on stdin/stdout. For Claude Code:
+
+```sh
+claude mcp add --scope user nodewatch -- nodewatch mcp
 ```
-:status   :sys   :scan /mnt/ssd256   :writers   :prune --apply   :doctor   :io   :history   :help
+
+Most other clients take this block (use the full path to `nodewatch` if it is
+not found):
+
+```json
+{ "mcpServers": { "nodewatch": { "command": "nodewatch", "args": ["mcp"] } } }
 ```
 
-## Prune safety
+It changes nothing but its own history file. `nodewatch mcp --allow-prune` adds one tool that deletes items
+listed by `prune`, chosen by id; it accepts no paths. It speaks MCP 2026-07-28
+and the versions back to 2024-11-05.
 
-Allowlist-only, never touches source, `.git`, or `node_modules`:
+**From a shell.** `nodewatch report --json` is the place to start.
+`nodewatch guide` prints the full instructions, which are also a skill in
+[`skills/nodewatch`](skills/nodewatch/SKILL.md).
 
-1. Stale `/tmp/.tmp*` dirs older than 24 h (agent leftovers).
-2. `go clean -cache` (regenerable Go build cache).
-3. `docker builder prune -f` (build cache only — no images/volumes).
+Exit codes: `0` ok, `64` bad usage, `66` path or id not found, `69` not
+available on this system, `70` failed, `77` permission denied, `130`
+interrupted. With `--json`, errors are JSON on stderr.
+
+Process command lines are shown to agents with likely secrets masked
+(`--token …`, `PASSWORD=…`, `Authorization:` headers, logins and tokens in
+URLs). This is best effort.
+
+## Deleting safely
+
+`prune` works from a fixed list:
+
+1. Your own `/tmp/.tmp*` entries in which nothing changed or arrived for 24 h.
+   Never one that holds a `.git` or `node_modules` folder, or a mounted drive.
+2. `go clean -cache` (Go build cache).
+3. `docker builder prune -f` (build cache only, no images or volumes).
+
+```sh
+nodewatch prune                                # list, with ids
+nodewatch prune --apply                        # ask, then delete everything listed
+nodewatch prune --apply --id go-build-cache    # ask, then delete one item
+```
+
+It asks you to type `yes`. Without a terminal, it needs `--yes` and either
+`--id` or `--all`. Items that changed or are in use are skipped, and so is the
+Go cache while a Go build is running. Processes of other users can only
+be checked with `sudo`; if one of yours cannot be checked, the result says so. Ctrl-C finishes the current item and leaves the rest. Each
+deletion is logged in `~/.local/state/nodewatch/prune.jsonl` when it starts and
+when it ends.
 
 ## History
 
-Snapshots append to `~/.local/state/nodewatch/history.jsonl`.
-`history` diffs the last two.
+`history` compares the drives now with the saved snapshot nearest to the time
+you ask for. `status` saves one every time, and the summary and `history` at
+most once an hour, in `~/.local/state/nodewatch/history.jsonl`. For a steady
+record, run `status` from cron:
+
+```
+0 * * * * nodewatch status >/dev/null
+```
 
 ## Platform support
 
 - **Linux** — fast path: `/proc` + `/sys` + `statvfs` (no dependencies).
 - **macOS / Windows** — `sysinfo` backend for mounts, CPU, RAM, processes;
-  disk gauges via sysinfo capacity. `writers`/`prune`/`smart` are Linux-oriented
-  and report empty state elsewhere.
+  disk gauges via sysinfo capacity. `writers`, `io` and
+  `smart` need Linux.
 
 ## Build
 
@@ -89,6 +138,6 @@ git tag v0.2.0 && git push --tags
 ## Tests
 
 ```sh
-cargo test --release   # 23 tests
+cargo test --release
 cargo clippy --all-targets -- -D warnings
 ```

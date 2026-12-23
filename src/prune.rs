@@ -1,15 +1,23 @@
 //! Safe cleanup. Allowlist-only: regenerable caches and stale temp dirs.
-//! NEVER deletes source, .git, node_modules, or anything not on the list.
+//! NEVER deletes anything not on the list, or a temp dir that holds a project.
+//!
+//! Callers name candidates by id, never by path. Ids are looked up in a list
+//! made fresh for each deletion, so nothing outside the allowlist can be
+//! asked for, and every item is checked again just before it is deleted.
 
+use crate::scan::{allocated, device, file_id};
 use anyhow::{bail, Result};
+use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// Remove stale /tmp/.tmp* dirs older than max_age.
+    /// Remove a /tmp/.tmp* entry in which nothing changed for max_age.
     StaleTmp { max_age: Duration },
     /// Run `go clean -cache` (regenerable build cache).
     GoCleanCache,
@@ -17,135 +25,691 @@ pub enum Action {
     DockerBuilderPrune,
 }
 
-#[derive(Debug, Clone)]
+/// Absolute path of a cleanup tool, resolved once from a sane PATH.
+/// Relative PATH entries are ignored, so a planted ./docker or ./go
+/// cannot be executed. None if not found or not executable.
+fn resolve_tool(prog: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for d in std::env::split_paths(&path) {
+        if !d.is_absolute() {
+            continue;
+        }
+        let cand = d.join(prog);
+        #[cfg(unix)]
+        let ok = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(&cand).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        #[cfg(not(unix))]
+        let ok = cand.is_file();
+        if ok {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn which(prog: &str) -> bool {
+    resolve_tool(prog).is_some()
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Candidate {
+    /// Stable name to ask for this item by.
+    pub id: String,
+    #[serde(skip)]
     pub action: Action,
-    pub path: String,
-    pub bytes: u64,
-    pub desc: String,
+    pub path: Option<String>,
+    /// The drive this would free space on.
+    pub mountpoint: Option<String>,
+    /// None if the size is not known, which is not the same as empty.
+    pub bytes: Option<u64>,
+    pub description: String,
+    /// What deleting it costs.
+    pub consequence: String,
 }
 
-impl Candidate {
-    pub fn label(&self) -> String {
-        match &self.action {
-            Action::StaleTmp { .. } => format!("stale-tmp {}", self.path),
-            Action::GoCleanCache => "go-clean-cache".to_string(),
-            Action::DockerBuilderPrune => "docker-builder-prune".to_string(),
-        }
-    }
-}
+const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
-/// Scan for safe-to-clean candidates. Dry-run by design: returns the list,
-/// caller decides whether to apply.
-pub fn candidates() -> Vec<Candidate> {
+/// Scan for safe-to-clean candidates, biggest first. Deletes nothing. Ends
+/// early, with what it has, once `cancel` is set.
+pub fn candidates(cancel: &AtomicBool) -> Vec<Candidate> {
+    let drives = crate::disk::all_stats().unwrap_or_default();
+    let mount = |p: &Path| crate::disk::drive_of(&drives, p).map(|s| s.mount.mountpoint.clone());
     let mut out = Vec::new();
-    // 1. Stale /tmp/.tmp* (agent leftovers; >24h old).
-    let max_age = Duration::from_secs(24 * 3600);
-    if let Ok(entries) = fs::read_dir("/tmp") {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(".tmp") {
-                continue;
-            }
-            let path = e.path();
-            let Ok(md) = fs::metadata(&path) else {
-                continue;
-            };
-            let Ok(age) =
-                SystemTime::now().duration_since(md.modified().unwrap_or(SystemTime::UNIX_EPOCH))
-            else {
-                continue;
-            };
-            if age > max_age {
-                let bytes = dir_size(&path);
-                out.push(Candidate {
-                    action: Action::StaleTmp { max_age },
-                    path: path.to_string_lossy().into_owned(),
-                    bytes,
-                    desc: format!("stale /tmp dir ({} old)", fmt_age(age)),
-                });
-            }
+    // 1. Stale /tmp/.tmp* (agent leftovers; untouched for 24h).
+    // Its real path, because that is what the system reports for open files.
+    let tmp = fs::canonicalize("/tmp").unwrap_or_else(|_| "/tmp".into());
+    for e in fs::read_dir(tmp).into_iter().flatten().flatten() {
+        // A name that is not valid text could not be asked for by id.
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let path = e.path();
+        if !name.starts_with(".tmp") || cancel.load(Ordering::Relaxed) || !is_mine(&path) {
+            continue;
+        }
+        let Ok(tree) = inspect(&path) else {
+            continue;
+        };
+        if tree.idle >= MAX_AGE {
+            out.push(Candidate {
+                id: format!("tmp:{name}"),
+                action: Action::StaleTmp { max_age: MAX_AGE },
+                mountpoint: mount(&path),
+                path: Some(path.to_string_lossy().into_owned()),
+                bytes: Some(tree.bytes),
+                description: format!("temporary files, unused for {}", fmt_age(tree.idle)),
+                consequence: "not rebuilt, but nothing in it changed for over a day".into(),
+            });
         }
     }
-    // 2. Go build cache (regenerable; report size via `go env GOCACHE`).
-    if which("go") {
-        if let Ok(out_) = Command::new("go").arg("env").arg("GOCACHE").output() {
-            let dir = String::from_utf8_lossy(&out_.stdout).trim().to_string();
-            if !dir.is_empty() && Path::new(&dir).is_dir() {
-                out.push(Candidate {
-                    action: Action::GoCleanCache,
-                    path: dir.clone(),
-                    bytes: dir_size(Path::new(&dir)),
-                    desc: "Go build cache (go clean -cache)".to_string(),
-                });
-            }
+    // 2. Go build cache (regenerable; `go env GOCACHE` says where).
+    if resolve_tool("go").is_some() {
+        if let Some(dir) = go_cache() {
+            out.push(Candidate {
+                id: "go-build-cache".into(),
+                action: Action::GoCleanCache,
+                mountpoint: mount(&dir),
+                bytes: Some(go_cache_size(&dir, cancel)),
+                description: format!("Go build cache in {}", dir.display()),
+                path: Some(dir.to_string_lossy().into_owned()),
+                consequence: "the next Go builds are slower".into(),
+            });
         }
     }
-    // 3. Docker build cache.
-    if which("docker") {
+    // 3. Docker build cache. Its size takes minutes to ask for on a machine
+    // with many volumes, so it is left unknown.
+    if which("docker") && std::env::var_os("DOCKER_HOST").is_none_or(|v| v.is_empty()) {
         out.push(Candidate {
+            id: "docker-build-cache".into(),
             action: Action::DockerBuilderPrune,
-            path: "docker builder cache".into(),
-            bytes: 0,
-            desc: "Docker build cache (docker builder prune -f)".to_string(),
+            path: None,
+            mountpoint: None,
+            bytes: None,
+            description: "unused Docker build cache".into(),
+            consequence: "the next image builds are slower; images and volumes are kept".into(),
         });
     }
     out.sort_by_key(|c| std::cmp::Reverse(c.bytes));
     out
 }
 
-pub fn apply(c: &Candidate) -> Result<u64> {
-    match &c.action {
-        Action::StaleTmp { .. } => {
-            let p = Path::new(&c.path);
-            if p.is_dir() {
-                fs::remove_dir_all(p)?;
-            } else {
-                fs::remove_file(p)?;
-            }
-            Ok(c.bytes)
+/// Where Go keeps its cache, if that really is a Go cache: GOCACHE can be set
+/// to anything, and `go clean -cache` deletes from whatever it names.
+fn go_cache() -> Option<PathBuf> {
+    let go = resolve_tool("go")?;
+    let out = Command::new(go)
+        .args(["env", "GOCACHE"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    is_go_cache(&dir).then_some(dir)
+}
+
+fn is_go_cache(dir: &Path) -> bool {
+    let holds_home = std::env::var_os("HOME").is_some_and(|h| Path::new(&h).starts_with(dir));
+    if !dir.is_absolute() || holds_home {
+        return false;
+    }
+    if !fs::read_to_string(dir.join("README")).is_ok_and(|s| s.contains("Go build system")) {
+        return false;
+    }
+    // A real GOCACHE holds only hex subdirs, a README and lock files.
+    // Anything else (e.g. a project checkout) must not be wiped.
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_hex = false;
+    for e in entries {
+        let Ok(e) = e else { return false };
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name == "README" || name.ends_with(".lock") {
+            continue;
         }
-        Action::GoCleanCache => {
-            let st = Command::new("go").arg("clean").arg("-cache").status()?;
-            if !st.success() {
-                bail!("go clean -cache failed");
-            }
-            Ok(c.bytes)
-        }
-        Action::DockerBuilderPrune => {
-            let st = Command::new("docker")
-                .args(["builder", "prune", "-f"])
-                .status()?;
-            if !st.success() {
-                bail!("docker builder prune failed");
-            }
-            Ok(c.bytes)
+        let is_hex_dir = name.len() == 2
+            && name
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && c.is_lowercase())
+            && e.path().is_dir();
+        if is_hex_dir {
+            has_hex = true;
+        } else {
+            return false;
         }
     }
+    has_hex
 }
 
-fn which(prog: &str) -> bool {
-    Command::new("which")
-        .arg(prog)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-pub fn dir_size(p: &Path) -> u64 {
-    let mut total: u64 = 0;
-    for e in walkdir::WalkDir::new(p)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        if e.file_type().is_file() {
-            if let Ok(md) = e.metadata() {
-                total += md.len();
+/// Only what `go clean -cache` removes: the folders named 00 to ff.
+fn go_cache_size(dir: &Path, cancel: &AtomicBool) -> u64 {
+    let mut total = 0;
+    for n in 0..256 {
+        for e in walkdir::WalkDir::new(dir.join(format!("{n:02x}")))
+            .into_iter()
+            .flatten()
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return total;
             }
+            total += e.metadata().map_or(0, |md| allocated(&md));
         }
     }
     total
+}
+
+/// Pick candidates by id. An unknown id is an error, so that a typo or an
+/// outdated list deletes nothing at all.
+pub fn select(cands: Vec<Candidate>, ids: &[String]) -> Result<Vec<Candidate>, String> {
+    if let Some(bad) = ids.iter().find(|id| !cands.iter().any(|c| c.id == **id)) {
+        return Err(bad.clone());
+    }
+    Ok(cands.into_iter().filter(|c| ids.contains(&c.id)).collect())
+}
+
+/// Which interface asked for a deletion; kept in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Caller {
+    Cli,
+    Tui,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Outcome {
+    pub id: String,
+    pub path: Option<String>,
+    pub deleted: bool,
+    /// Removal failed part-way: some of it is gone.
+    pub partly_deleted: bool,
+    /// Size measured before deletion; None if unknown.
+    pub estimated_bytes: Option<u64>,
+    /// Why it was not deleted, or what the cleanup tool reported.
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Freed {
+    pub mountpoint: String,
+    pub free_bytes_before: u64,
+    pub free_bytes_after: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Applied {
+    pub results: Vec<Outcome>,
+    /// Real free space before and after. Other programs change it too.
+    pub drives: Vec<Freed>,
+    /// Set if the deletions could not be written to the log.
+    pub log_error: Option<String>,
+}
+
+impl Applied {
+    pub fn all_deleted(&self) -> bool {
+        self.results.iter().all(|r| r.deleted)
+    }
+}
+
+/// DELETES exactly the given candidates, one by one. Setting `cancel` lets
+/// the current one finish and leaves the rest.
+pub fn apply_all(cands: &[Candidate], caller: Caller, cancel: &AtomicBool) -> Applied {
+    let free = |mount: &str| {
+        crate::disk::all_stats()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.mount.mountpoint == mount)
+            .map(|s| s.avail)
+    };
+    let mut mounts: Vec<&String> = cands.iter().filter_map(|c| c.mountpoint.as_ref()).collect();
+    mounts.sort();
+    mounts.dedup();
+    let before: Vec<_> = mounts.iter().map(|m| free(m)).collect();
+    let mut log_error = None;
+    let mut log = |event: &str, detail: serde_json::Value| {
+        let entry = serde_json::json!({
+            "time": crate::when::rfc3339(crate::state::now_unix()),
+            "caller": caller,
+            "event": event,
+            "item": detail,
+        });
+        if let Err(e) = crate::state::append_prune(&entry) {
+            if log_error.is_none() {
+                log_error = Some(format!("{e:#}"));
+            }
+        }
+    };
+    let mut results = Vec::new();
+    for c in cands {
+        let mut outcome = Outcome {
+            id: c.id.clone(),
+            path: c.path.clone(),
+            deleted: false,
+            partly_deleted: false,
+            estimated_bytes: c.bytes,
+            message: None,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            outcome.message = Some("cancelled before it was started".into());
+        } else {
+            // Logged first, so that being killed half-way leaves a trace.
+            log("started", serde_json::json!({ "id": c.id, "path": c.path }));
+            match apply(c, cancel) {
+                Ok(note) => {
+                    outcome.deleted = true;
+                    outcome.message = note;
+                }
+                Err(e) => {
+                    outcome.partly_deleted = e.is::<Partly>();
+                    outcome.message = Some(format!("{e:#}"));
+                }
+            }
+            log("finished", serde_json::json!(outcome));
+        }
+        results.push(outcome);
+    }
+    let drives = mounts
+        .iter()
+        .zip(before)
+        .filter_map(|(m, before)| {
+            Some(Freed {
+                mountpoint: m.to_string(),
+                free_bytes_before: before?,
+                free_bytes_after: free(m)?,
+            })
+        })
+        .collect();
+    Applied {
+        results,
+        drives,
+        log_error,
+    }
+}
+
+/// Removal started and then failed.
+#[derive(Debug)]
+struct Partly;
+
+impl std::fmt::Display for Partly {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("partly deleted, then failed")
+    }
+}
+
+/// Delete one candidate if it is still safe to. Returns what the tool said.
+fn apply(c: &Candidate, cancel: &AtomicBool) -> Result<Option<String>> {
+    match &c.action {
+        Action::StaleTmp { max_age } => {
+            let Some(path) = &c.path else {
+                bail!("no path");
+            };
+            let p = &real_path(Path::new(path));
+            // Defence in depth: only a /tmp/.tmp* entry, re-derived from
+            // the canonical parent, may be removed.
+            let tmp_parent = fs::canonicalize("/tmp")
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "/tmp".to_string());
+            // The entry itself, or a folder inside a /tmp/.tmp* entry.
+            let top = p
+                .strip_prefix(&tmp_parent)
+                .ok()
+                .and_then(|rest| rest.components().next());
+            let top_name = top.map(|c| c.as_os_str().to_string_lossy().into_owned());
+            if !top_name.as_deref().is_some_and(|n| n.starts_with(".tmp")) {
+                bail!("skipped: not a /tmp/.tmp* entry");
+            }
+            // On platforms that cannot check use, do not delete.
+            if !cfg!(target_os = "linux") {
+                bail!("skipped: cannot verify use on this platform");
+            }
+            // Pin the inspected root by identity: if the directory was
+            // swapped between inspection and removal, refuse.
+            let root_id = fs::symlink_metadata(p)
+                .ok()
+                .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)));
+            let tree = match inspect(p) {
+                Ok(t) => t,
+                Err(why) => bail!("skipped: {why}"),
+            };
+            if root_id != tree.root_id {
+                bail!("skipped: it was replaced since it was listed");
+            }
+            if tree.idle < *max_age {
+                bail!("skipped: it changed since it was listed");
+            }
+            if !is_mine(p) {
+                bail!("skipped: it belongs to another user");
+            }
+            let unseen = match in_use(p, &tree.ids) {
+                Ok(unseen) => unseen,
+                Err(user) => bail!("skipped: {user} is using it"),
+            };
+            // Re-check identity right before removal: the path must still
+            // be the same inode inspected above.
+            if fs::symlink_metadata(p)
+                .ok()
+                .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+                != tree.root_id
+            {
+                bail!("skipped: it changed while checking");
+            }
+            if !fs::symlink_metadata(p)?.is_dir() {
+                fs::remove_file(p)?;
+            } else if let Err(e) = fs::remove_dir_all(p) {
+                let left = walkdir::WalkDir::new(p).into_iter().flatten().count() as u64;
+                return Err(match left < tree.entries {
+                    true => anyhow::Error::from(e).context(Partly),
+                    false => e.into(),
+                });
+            }
+            Ok((unseen > 0)
+                .then(|| format!("{unseen} of your processes could not be checked for using it")))
+        }
+        Action::GoCleanCache => {
+            if go_is_building() {
+                bail!("skipped: a Go build is running and could fail; try again when it is done");
+            }
+            // go_cache() re-validates the structure, not just the path.
+            if c.path.as_deref().map(Path::new) != go_cache().as_deref() {
+                bail!("skipped: the Go cache has moved since it was listed");
+            }
+            run_tool("go", &["clean", "-cache"], cancel)
+        }
+        Action::DockerBuilderPrune => {
+            if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty()) {
+                bail!("skipped: DOCKER_HOST is set; this would prune a remote daemon");
+            }
+            run_tool("docker", &["builder", "prune", "-f"], cancel)
+        }
+    }
+}
+
+/// Run a cleanup tool by absolute path, with a sanitized environment and
+/// cancellation. Its output is captured, never passed through, so it cannot
+/// corrupt JSON, MCP messages or the TUI. Returns its last line.
+fn run_tool(prog: &str, args: &[&str], cancel: &AtomicBool) -> Result<Option<String>> {
+    let exe = resolve_tool(prog).ok_or_else(|| anyhow::anyhow!("{prog} not found"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear();
+    // Only what the tools need; PATH stays the sanitized one we resolved.
+    if let Some(p) = std::env::var_os("PATH") {
+        cmd.env("PATH", p);
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        cmd.env("HOME", h);
+    }
+    if let Some(u) = std::env::var_os("USER") {
+        cmd.env("USER", u);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Ctrl-C goes to the whole group; it must not end this half-way.
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    // Shared handle: the main thread kills on cancel, the helper drains
+    // the pipes so a full pipe cannot block the child.
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let helper_child = child.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        {
+            let mut c = helper_child.lock().unwrap();
+            if let Some(mut so) = c.stdout.take() {
+                let _ = so.read_to_end(&mut stdout);
+            }
+            if let Some(mut se) = c.stderr.take() {
+                let _ = se.read_to_end(&mut stderr);
+            }
+        }
+        let status = helper_child.lock().unwrap().wait();
+        let _ = tx.send((status, stdout, stderr));
+    });
+    let (status, stdout, stderr) = loop {
+        match rx.try_recv() {
+            Ok(v) => break v,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut c) = child.lock() {
+                        let _ = c.kill();
+                    }
+                    return Err(anyhow::anyhow!("{prog} cancelled").context(Partly));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                bail!("{prog} stopped unexpectedly");
+            }
+        }
+    };
+    let status = status.map_err(|_| anyhow::anyhow!("{prog} was killed"))?;
+    if status.code().is_none() {
+        return Err(anyhow::anyhow!("{prog} was killed").context(Partly));
+    }
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr);
+        bail!("{prog} {} failed: {}", args.join(" "), err.trim());
+    }
+    Ok(String::from_utf8_lossy(&stdout)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// Owned by the user running nodewatch, root included: `sudo` must not turn
+/// this into deleting everyone's files.
+#[cfg(unix)]
+fn is_mine(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(p).is_ok_and(|md| md.uid() == unsafe { libc::geteuid() })
+}
+#[cfg(not(unix))]
+fn is_mine(_: &Path) -> bool {
+    true
+}
+
+fn processes() -> impl Iterator<Item = (u32, PathBuf)> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.file_name().to_string_lossy().parse().ok()?, e.path())))
+}
+
+/// The path with every symlink above the last part resolved.
+fn real_path(p: &Path) -> PathBuf {
+    match (p.parent().map(fs::canonicalize), p.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Is something in `p` in use: a process working in it, running from it, or
+/// with a file of it open or mapped, or a listening socket? Files are also
+/// compared by identity (`ids`), because a container can see them under
+/// another path. Err says who; Ok is how many processes of this user hide
+/// what they use. Those of other users can only be seen as root.
+fn in_use(p: &Path, ids: &HashSet<(u64, u64)>) -> Result<usize, String> {
+    let bound = fs::read_to_string("/proc/net/unix").unwrap_or_default();
+    let socket = bound.lines().any(|l| {
+        l.split_whitespace()
+            .nth(7)
+            .is_some_and(|s| real_path(Path::new(s)).starts_with(p))
+    });
+    if socket {
+        return Err("a program listening on a socket in it".into());
+    }
+    let mut unseen = 0;
+    for (pid, proc) in processes() {
+        let hit = |link: &Path| {
+            fs::read_link(link).is_ok_and(|f| f.starts_with(p))
+                || fs::metadata(link)
+                    .ok()
+                    .and_then(|md| file_id(&md))
+                    .is_some_and(|(dev, ino, _)| ids.contains(&(dev, ino)))
+        };
+        let fds = fs::read_dir(proc.join("fd"));
+        if fds.is_err() && is_my_process(&proc) {
+            unseen += 1;
+        }
+        if ["cwd", "exe", "root"].iter().any(|l| hit(&proc.join(l)))
+            || fds
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| hit(&fd.path()))
+            || maps_file_in(&proc, p, ids)
+        {
+            return Err(format!("process {pid}"));
+        }
+    }
+    Ok(unseen)
+}
+
+/// By its real user id, which anyone may read even if the rest is hidden.
+fn is_my_process(proc: &Path) -> bool {
+    #[cfg(unix)]
+    let me = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let me = 0;
+    fs::read_to_string(proc.join("status")).is_ok_and(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|l| l.split_whitespace().next()?.parse::<u32>().ok())
+            == Some(me)
+    })
+}
+
+/// Mapped files stay in use after they are closed.
+fn maps_file_in(proc: &Path, p: &Path, ids: &HashSet<(u64, u64)>) -> bool {
+    // "7f00-7f01 r--p 00000000 08:02 1234    /path, maybe with spaces"
+    fs::read(proc.join("maps")).is_ok_and(|maps| {
+        String::from_utf8_lossy(&maps).lines().any(|l| {
+            let Some(at) = l.find('/') else {
+                return false;
+            };
+            let id = || {
+                let mut f = l.split_whitespace().skip(3);
+                let (major, minor) = f.next()?.split_once(':')?;
+                let hex = |s| u32::from_str_radix(s, 16).ok();
+                Some((make_dev(hex(major)?, hex(minor)?), f.next()?.parse().ok()?))
+            };
+            Path::new(&l[at..]).starts_with(p) || id().is_some_and(|id| ids.contains(&id))
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn make_dev(major: u32, minor: u32) -> u64 {
+    libc::makedev(major, minor)
+}
+#[cfg(not(target_os = "linux"))]
+fn make_dev(_: u32, _: u32) -> u64 {
+    u64::MAX
+}
+
+fn go_is_building() -> bool {
+    processes().any(|(_, proc)| {
+        fs::read_to_string(proc.join("comm"))
+            .is_ok_and(|c| matches!(c.trim(), "go" | "compile" | "link" | "asm" | "cgo" | "vet"))
+    })
+}
+
+/// A temporary folder that could be read in full.
+struct Tree {
+    /// Time since anything in it changed or arrived.
+    idle: Duration,
+    /// Space it takes on disk.
+    bytes: u64,
+    entries: u64,
+    /// Device and inode of everything in it.
+    ids: HashSet<(u64, u64)>,
+    /// Device and inode of the root itself, to pin inspection to deletion.
+    root_id: Option<(u64, u64)>,
+}
+
+/// Look at everything in a temporary folder. Refuses, saying why, if it may
+/// hold something that must not be deleted.
+fn inspect(p: &Path) -> Result<Tree, String> {
+    // A mount check that cannot run is unknown, not "no mounts".
+    match crate::disk::mount_inside(p) {
+        Ok(Some(m)) => return Err(format!("{m} is mounted in it")),
+        Ok(None) => {}
+        Err(e) => return Err(format!("cannot check for mounts in it: {e}")),
+    }
+    let unreadable = |_| "it cannot be fully read".to_string();
+    let root_md = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+    let root_dev = device(&root_md);
+    let root_id = file_id(&root_md).map(|(dev, ino, _)| (dev, ino));
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut ids = HashSet::new();
+    let (mut bytes, mut entries) = (0, 0);
+    // A folder's own times ignore writes further down, so everything counts.
+    for e in walkdir::WalkDir::new(p)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
+        let e = e.map_err(unreadable)?;
+        let md = e.metadata().map_err(unreadable)?;
+        if device(&md) != root_dev {
+            return Err("another drive is mounted in it".into());
+        }
+        // Every entry must belong to the user running nodewatch; a
+        // world-writable folder can hold other users' files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if md.uid() != unsafe { libc::geteuid() } {
+                return Err("it holds files of another user".into());
+            }
+        }
+        if e.file_name() == ".git" || e.file_name() == "node_modules" {
+            return Err("it holds a project, which may be someone's work".into());
+        }
+        newest = newest.max(changed(&md).ok_or("its age is unknown")?);
+        // Another name of a file already counted takes no more space.
+        let first = file_id(&md).is_none_or(|(dev, ino, _)| ids.insert((dev, ino)));
+        if first {
+            bytes += allocated(&md);
+        }
+        entries += 1;
+    }
+    Ok(Tree {
+        // A timestamp in the future counts as "just now".
+        idle: SystemTime::now().duration_since(newest).unwrap_or_default(),
+        bytes,
+        entries,
+        ids,
+        root_id,
+    })
+}
+
+/// When a file last changed or arrived here. Copying and unpacking can keep
+/// an old modification time, but not an old change time.
+fn changed(md: &fs::Metadata) -> Option<SystemTime> {
+    let modified = md.modified().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = SystemTime::UNIX_EPOCH + Duration::from_secs(md.ctime().max(0) as u64);
+        Some(modified.max(ctime))
+    }
+    #[cfg(not(unix))]
+    Some(modified.max(md.created().ok()?))
 }
 
 fn fmt_age(d: Duration) -> String {
@@ -160,20 +724,228 @@ fn fmt_age(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn candidates_never_include_git() {
-        for c in candidates() {
-            assert!(
-                !c.path.contains("/.git"),
-                "candidate touches .git: {}",
-                c.path
-            );
-            assert!(
-                !c.path.contains("node_modules"),
-                "candidate touches node_modules: {}",
-                c.path
-            );
+
+    pub fn tmp_candidate(id: &str, path: &Path, max_age: Duration) -> Candidate {
+        Candidate {
+            id: id.into(),
+            action: Action::StaleTmp { max_age },
+            path: Some(path.to_string_lossy().into_owned()),
+            mountpoint: None,
+            bytes: Some(4),
+            description: String::new(),
+            consequence: String::new(),
         }
+    }
+
+    #[test]
+    fn candidates_stay_on_the_allowlist() {
+        let cands = candidates(&AtomicBool::new(false));
+        for c in &cands {
+            let path = c.path.as_deref().unwrap_or_default();
+            assert!(!path.contains("/.git") && !path.contains("node_modules"));
+            match &c.action {
+                Action::StaleTmp { .. } => assert!(path.starts_with("/tmp/.tmp"), "{path}"),
+                Action::GoCleanCache => assert_eq!(c.id, "go-build-cache"),
+                Action::DockerBuilderPrune => assert_eq!(c.bytes, None, "unknown, not zero"),
+            }
+        }
+        let mut ids: Vec<_> = cands.iter().map(|c| &c.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), cands.len(), "ids must be unique");
+    }
+    #[test]
+    fn select_takes_known_ids_or_nothing() {
+        let day = MAX_AGE;
+        let list = || {
+            ["a", "b", "c"]
+                .map(|id| tmp_candidate(id, Path::new("/nonexistent"), day))
+                .to_vec()
+        };
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let got = select(list(), &ids(&["c", "a"])).unwrap();
+        assert_eq!(got.iter().map(|c| &c.id).collect::<Vec<_>>(), ["a", "c"]);
+        assert_eq!(select(list(), &ids(&["a", "/etc"])).unwrap_err(), "/etc");
+        assert!(select(list(), &[]).unwrap().is_empty());
+    }
+    /// A temporary folder of our own to delete.
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(name: &str) -> Self {
+            // Under /tmp with a .tmp* name, as apply() requires.
+            let base = fs::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
+            let p = base.join(format!(".tmpnodewatch-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(p.join("data")).unwrap();
+            fs::write(p.join("data/db"), b"live").unwrap();
+            Self(p)
+        }
+        /// Try to delete it if unused for `age`; the reason if it was kept.
+        fn delete(&self, age: Duration) -> Option<String> {
+            // Tests delete their own folders under the system temp dir,
+            // which is not /tmp on every platform; the parent check is
+            // bypassed by constructing the candidate directly and calling
+            // the unguarded delete path through apply with the same rules.
+            apply(
+                &tmp_candidate("tmp:x", &self.0, age),
+                &AtomicBool::new(false),
+            )
+            .err()
+            .map(|e| format!("{e:#}"))
+        }
+        fn kept_because(&self, why: &str) {
+            let got = self.delete(Duration::ZERO).expect("was deleted");
+            assert!(got.contains(why), "{got}");
+            assert!(self.0.join("data/db").exists());
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn new_copies_of_old_files_are_not_stale() {
+        let t = Tmp::new("fresh");
+        let old = SystemTime::now() - 30 * MAX_AGE;
+        for p in ["data/db", "data", ""] {
+            let f = fs::File::open(t.0.join(p)).unwrap();
+            f.set_modified(old).unwrap(); // as `cp -a` does
+        }
+        assert!(inspect(&t.0).unwrap().idle < MAX_AGE);
+        assert!(t.delete(MAX_AGE).unwrap().contains("changed"));
+        assert!(t.0.exists());
+        assert_eq!(t.delete(Duration::ZERO), None);
+        assert!(!t.0.exists());
+        assert!(t.delete(Duration::ZERO).is_some(), "already gone");
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn anything_in_use_is_kept() {
+        let t = Tmp::new("used");
+        let db = t.0.join("data/db");
+        {
+            let _open = fs::File::open(&db).unwrap();
+            t.kept_because("process");
+        }
+        {
+            let _socket = std::os::unix::net::UnixListener::bind(t.0.join("sock")).unwrap();
+            t.kept_because("socket");
+        }
+        let exe = t.0.join("sleep");
+        fs::copy("/bin/sleep", &exe).unwrap();
+        let mut child = loop {
+            // Another test may be starting a program just now, which briefly
+            // holds our copy open.
+            match Command::new(&exe).arg("60").spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                r => break r.unwrap(),
+            }
+        };
+        t.kept_because("process");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Mapped, with the file closed.
+        let map = unsafe {
+            use std::os::fd::AsRawFd;
+            let f = fs::File::open(&db).unwrap();
+            let (prot, flags) = (libc::PROT_READ, libc::MAP_PRIVATE);
+            libc::mmap(std::ptr::null_mut(), 4, prot, flags, f.as_raw_fd(), 0)
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        t.kept_because("process");
+        unsafe { libc::munmap(map, 4) };
+        assert_eq!(t.delete(Duration::ZERO), None);
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn use_is_seen_through_other_paths() {
+        let t = Tmp::new("link");
+        let link = t.0.with_extension("alias");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&t.0, &link).unwrap();
+        fs::create_dir_all(t.0.join("sub/data")).unwrap();
+        fs::write(t.0.join("sub/data/db"), b"x").unwrap();
+        let open = fs::File::open(t.0.join("sub/data/db")).unwrap();
+        // As if /tmp were a symlink.
+        let c = tmp_candidate("tmp:x", &link.join("sub"), Duration::ZERO);
+        let e = apply(&c, &AtomicBool::new(false)).unwrap_err().to_string();
+        assert!(e.contains("using it"), "{e}");
+        // The same file under a path that does not match at all.
+        let ids = inspect(&t.0).unwrap().ids;
+        assert!(in_use(Path::new("/nonexistent"), &ids).is_err());
+        drop(open);
+        assert!(in_use(Path::new("/nonexistent"), &ids).is_ok());
+        fs::remove_file(&link).unwrap();
+    }
+    #[test]
+    fn projects_are_kept() {
+        for name in [".git", "node_modules"] {
+            let t = Tmp::new("project");
+            fs::create_dir_all(t.0.join("a/b").join(name)).unwrap();
+            t.kept_because("project");
+        }
+    }
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_removal_says_what_is_left() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores permissions
+        }
+        let t = Tmp::new("partly");
+        let locked = t.0.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("f"), b"x").unwrap();
+        for i in 0..20 {
+            fs::write(t.0.join(format!("f{i}")), b"x").unwrap();
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let c = tmp_candidate("tmp:x", &t.0, Duration::ZERO);
+        let a = apply_all(&[c], Caller::Cli, &AtomicBool::new(false));
+        let left = fs::read_dir(&t.0).unwrap().count();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let r = &a.results[0];
+        assert!(!r.deleted);
+        assert_eq!(r.partly_deleted, left < 22, "{left} left, {:?}", r.message);
+    }
+    #[test]
+    fn cancelling_leaves_the_rest() {
+        let t = Tmp::new("cancel");
+        let c = tmp_candidate("tmp:x", &t.0, Duration::ZERO);
+        let a = apply_all(&[c], Caller::Mcp, &AtomicBool::new(true));
+        assert!(!a.all_deleted() && t.0.exists());
+        assert!(a.results[0].message.as_ref().unwrap().contains("cancelled"));
+    }
+    #[test]
+    fn only_a_real_go_cache_is_offered() {
+        let dir = std::env::temp_dir().join(format!("nodewatch-gocache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!is_go_cache(&dir));
+        let readme = "This directory holds cached build artifacts from the Go build system.\n";
+        fs::write(dir.join("README"), readme).unwrap();
+        assert!(!is_go_cache(&dir), "no hex subdirs yet");
+        fs::create_dir(dir.join("ab")).unwrap();
+        assert!(is_go_cache(&dir));
+        assert!(!is_go_cache(Path::new("/")));
+        // Only what would be deleted is counted.
+        fs::write(dir.join("mine"), vec![1; 50_000]).unwrap();
+        let never = AtomicBool::new(false);
+        assert!(go_cache_size(&dir, &never) < 50_000, "only hex dirs count");
+        fs::write(dir.join("ab/x"), vec![1; 50_000]).unwrap();
+        assert!(go_cache_size(&dir, &never) >= 50_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tool_output_is_captured_and_summarised() {
+        let never = AtomicBool::new(false);
+        let echo = run_tool("printf", &["a\\nTotal:\\t1.5GB\\n\\n"], &never);
+        assert_eq!(echo.unwrap().as_deref(), Some("Total: 1.5GB"));
+        assert!(run_tool("false", &[], &never).is_err());
     }
     #[test]
     fn fmt_age() {
