@@ -62,7 +62,18 @@ pub fn scan() -> Result<Vec<Mount>> {
         }
         if matches!(
             fst,
-            "tmpfs" | "squashfs" | "devtmpfs" | "efivarfs" | "overlay"
+            "tmpfs"
+                | "squashfs"
+                | "devtmpfs"
+                | "efivarfs"
+                | "overlay"
+                | "pipefs"
+                | "hugetlbfs"
+                | "configfs"
+                | "devpts"
+                | "mqueue"
+                | "rpc_pipefs"
+                | "autofs"
         ) {
             continue;
         }
@@ -102,29 +113,26 @@ pub fn scan() -> Result<Vec<Mount>> {
 }
 
 fn unescape(s: &str) -> String {
-    // /proc/self/mounts escapes spaces as \040 etc.
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            let mut oct = String::new();
-            for _ in 0..3 {
-                if let Some(&n) = chars.peek() {
-                    if n.is_ascii_digit() {
-                        oct.push(chars.next().unwrap());
-                    } else {
-                        break;
-                    }
+    // /proc/self/mounts escapes raw bytes as \ooo; a multi-byte UTF-8
+    // character is several escapes, so decode bytes, not chars.
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(u8::is_ascii_digit) {
+                if let Ok(b) = u8::from_str_radix(core::str::from_utf8(oct).unwrap(), 8) {
+                    out.push(b);
+                    i += 4;
+                    continue;
                 }
             }
-            if let Ok(b) = u8::from_str_radix(&oct, 8) {
-                out.push(b as char);
-                continue;
-            }
         }
-        out.push(c);
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(unix)]
@@ -139,23 +147,29 @@ pub fn stat(m: &Mount) -> Result<Stats> {
     }
     // Blocks are counted in f_frsize; f_bsize is only the preferred I/O size
     // (1 MiB on macOS).
-    let bsize = st.f_frsize as u64;
+    let bsize = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    let used_blocks = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64);
+    let inodes_used = (st.f_files as u64).saturating_sub(st.f_ffree as u64);
     Ok(Stats {
         mount: m.clone(),
         size: st.f_blocks as u64 * bsize,
-        used: (st.f_blocks as u64 - st.f_bfree as u64) * bsize,
+        used: used_blocks * bsize,
         avail: st.f_bavail as u64 * bsize,
         inodes: st.f_files as u64,
-        inodes_used: (st.f_files - st.f_ffree) as u64,
+        inodes_used,
         alias_of: None,
     })
 }
 
 /// Non-Unix: no statvfs — take real capacity from sysinfo's disk list,
 /// matched by mount point. Inodes are not exposed there, so they report 0.
+/// A mount with no sysinfo entry is unknown, not a zero-size drive.
 #[cfg(not(unix))]
-pub fn stat(m: &Mount) -> Result<Stats> {
-    let mut disks = sysinfo::Disks::new_with_refreshed_list();
+pub fn stat(m: &Mount, disks: &sysinfo::Disks) -> Result<Stats> {
     for d in disks.list() {
         if d.mount_point().to_string_lossy() == m.mountpoint {
             let total = d.total_space();
@@ -171,15 +185,10 @@ pub fn stat(m: &Mount) -> Result<Stats> {
             });
         }
     }
-    Ok(Stats {
-        mount: m.clone(),
-        size: 0,
-        used: 0,
-        avail: 0,
-        inodes: 0,
-        inodes_used: 0,
-        alias_of: None,
-    })
+    Err(anyhow::anyhow!(
+        "no sysinfo disk for mount {}",
+        m.mountpoint
+    ))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -193,14 +202,24 @@ pub struct Readings {
 pub fn readings() -> Result<Readings> {
     let mut out = Readings::default();
     let mut failed = Vec::new();
+    // Enumerate sysinfo disks once, not per mount.
+    #[cfg(not(unix))]
+    let sysinfo_disks = sysinfo::Disks::new_with_refreshed_list();
     for m in scan()? {
-        match stat(&m) {
+        #[cfg(unix)]
+        let r = stat(&m);
+        #[cfg(not(unix))]
+        let r = stat(&m, &sysinfo_disks);
+        match r {
             Ok(s) => out.mounts.push(s),
             Err(e) => failed.push((m, format!("{e:#}"))),
         }
     }
     out.failed = unread_drives(&out.mounts, failed);
-    mark_aliases(&mut out.mounts, &bind_mounts());
+    // If the bind info could not be read, alias marking would guess wrong.
+    if let Some(binds) = bind_mounts() {
+        mark_aliases(&mut out.mounts, &binds);
+    }
     Ok(out)
 }
 
@@ -262,46 +281,62 @@ fn mark_aliases(all: &mut [Stats], binds: &HashMap<String, String>) {
 }
 
 /// Used bytes of the drive mounted at `path`, if that shows the whole drive.
+/// None if `path` is not a whole drive, or the bind info could not be read.
 pub fn whole_drive_used(path: &str) -> Option<u64> {
     let all = all_stats().ok()?;
     let s = all.iter().find(|s| s.mount.mountpoint == path)?;
-    (!bind_mounts().contains_key(path)).then_some(s.used)
+    let binds = bind_mounts()?;
+    (!binds.contains_key(path)).then_some(s.used)
 }
 
 /// Mountpoints that show only a folder of their filesystem, and which one.
 #[cfg(target_os = "linux")]
-fn bind_mounts() -> HashMap<String, String> {
+fn bind_mounts() -> Option<HashMap<String, String>> {
     // "36 35 98:0 /root/of/mount /mountpoint options..."
-    fs::read_to_string("/proc/self/mountinfo")
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split(' ').skip(3);
-            let (root, mountpoint) = (f.next()?, f.next()?);
-            (root != "/").then(|| (unescape(mountpoint), unescape(root)))
-        })
-        .collect()
+    let data = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    Some(
+        data.lines()
+            .filter_map(|l| {
+                let mut f = l.split(' ').skip(3);
+                let (root, mountpoint) = (f.next()?, f.next()?);
+                (root != "/").then(|| (unescape(mountpoint), unescape(root)))
+            })
+            .collect(),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bind_mounts() -> HashMap<String, String> {
-    HashMap::new()
+fn bind_mounts() -> Option<HashMap<String, String>> {
+    // No /proc/self/mountinfo off Linux; sysinfo disks have no bind info.
+    None
 }
 
 /// Something mounted at or below `p`, on whatever kind of filesystem.
-pub fn mount_inside(p: &Path) -> Option<String> {
-    fs::read_to_string("/proc/self/mountinfo")
-        .unwrap_or_default()
+/// Err when mounts cannot be checked (no /proc/self/mountinfo, or it
+/// could not be read), so callers cannot treat "unknown" as "none".
+#[cfg(target_os = "linux")]
+pub fn mount_inside(p: &Path) -> Result<Option<String>> {
+    let data =
+        fs::read_to_string("/proc/self/mountinfo").context("reading /proc/self/mountinfo")?;
+    Ok(data
         .lines()
         .filter_map(|l| l.split(' ').nth(4).map(unescape))
-        .find(|m| Path::new(m).starts_with(p))
+        .find(|m| Path::new(m).starts_with(p)))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_inside(_p: &Path) -> Result<Option<String>> {
+    Err(anyhow::anyhow!(
+        "cannot check for mounts inside on this platform"
+    ))
 }
 
 /// Every path under which the same folder can be reached. None if it is a
 /// whole drive.
 #[cfg(target_os = "linux")]
 pub fn names_of(path: &Path) -> Result<Option<Vec<PathBuf>>> {
-    Ok(names_in(&all_stats()?, &bind_mounts(), path))
+    let binds = bind_mounts().context("reading /proc/self/mountinfo")?;
+    Ok(names_in(&all_stats()?, &binds, path))
 }
 
 #[cfg(target_os = "linux")]

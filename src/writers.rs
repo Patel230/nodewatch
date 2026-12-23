@@ -109,6 +109,16 @@ fn written(pid: u32) -> Option<u64> {
         .find_map(|l| l.strip_prefix("write_bytes: ")?.parse().ok())
 }
 
+/// Start tick of a process, so a reused pid is not mistaken for the
+/// same process. None if it is gone.
+fn start_tick(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // After comm: field 22 (starttime) is index 19.
+    f.get(19)?.parse().ok()
+}
+
 fn opened_for_write(pid: u32, fd: &str) -> bool {
     fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
         .ok()
@@ -174,9 +184,11 @@ pub fn run(
 ) -> Result<Report> {
     let (target, name) = Target::new(path)?;
     // Each reading has its own time: a pass is slow on a busy machine.
-    let before: HashMap<u32, (Instant, u64)> = pids()
+    // Record the start tick so a reused pid is not matched to its
+    // predecessor's baseline.
+    let before: HashMap<u32, (Instant, u64, Option<u64>)> = pids()
         .into_iter()
-        .filter_map(|p| Some((p, (Instant::now(), written(p)?))))
+        .filter_map(|p| Some((p, (Instant::now(), written(p)?, start_tick(p)))))
         .collect();
     let started = Instant::now();
     crate::stop::sleep(sample, cancel);
@@ -185,7 +197,12 @@ pub fn run(
     let (mut writers, mut others) = (Vec::new(), Vec::new());
     let (mut inspected, mut denied) = (0, 0);
     for pid in pids() {
-        let rate = before.get(&pid).and_then(|(at, was)| {
+        let rate = before.get(&pid).and_then(|(at, was, start)| {
+            // A reused pid, or a window too short to measure, gives no
+            // trustworthy rate.
+            if *start != start_tick(pid) || at.elapsed() < Duration::from_millis(50) {
+                return None;
+            }
             let now = written(pid)?;
             Some(now.saturating_sub(*was) as f64 / at.elapsed().as_secs_f64())
         });

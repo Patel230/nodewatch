@@ -27,6 +27,8 @@ pub struct Output {
     pub exit: u8,
     /// Something went wrong that did not stop the command.
     pub warning: Option<String>,
+    /// Emit `text` verbatim even under --json (completions, watch).
+    pub raw: bool,
 }
 
 impl Output {
@@ -36,6 +38,7 @@ impl Output {
             json,
             exit: 0,
             warning: None,
+            raw: false,
         }
     }
 }
@@ -148,7 +151,7 @@ fn report(ctx: &Ctx) -> Outcome {
     let p = ctx.paint;
     if let Ok(s) = &sys {
         let up = system::fmt_uptime(s.uptime_secs);
-        let _ = writeln!(text, "{}   up {up}", p.bold(&s.hostname));
+        let _ = writeln!(text, "{}   up {up}", p.bold(&clean(&s.hostname)));
     }
     let _ = writeln!(text, "{}", summary_line(&checks, p));
     for c in &problems {
@@ -685,14 +688,21 @@ fn history(since: &str, last: Option<usize>) -> Outcome {
                 .collect::<Vec<_>>(),
             "snapshots_available": snaps.len(),
         });
-        if text.is_empty() {
+        if snaps.is_empty() {
             text = NO_HISTORY.into();
         }
         return Ok(Output::new(text, json));
     }
 
     let secs = when::parse_span(since).map_err(|e| Failure::usage(format!("{e:#}")))?;
-    let stats = disk::drives()?;
+    // One readings pass for both the comparison and the unread check.
+    let readings = disk::readings()?;
+    let stats: Vec<Stats> = readings
+        .mounts
+        .iter()
+        .filter(|s| s.alias_of.is_none())
+        .cloned()
+        .collect();
     let now = state::now_unix();
     // From now on there will be something to compare with.
     let saved = not_saved(state::record_if_due(&stats));
@@ -744,10 +754,9 @@ fn history(since: &str, last: Option<usize>) -> Outcome {
         }
     }
     // Second mounts are in snapshots too, so compare with every mount.
-    let all = disk::readings()?;
-    let (unread, missing): (Vec<_>, Vec<_>) = state::missing(base, &all.mounts)
+    let (unread, missing): (Vec<_>, Vec<_>) = state::missing(base, &readings.mounts)
         .into_iter()
-        .partition(|m| all.failed.iter().any(|(f, _)| f == m));
+        .partition(|m| readings.failed.iter().any(|(f, _)| f == m));
     for m in &unread {
         let _ = writeln!(text, "  {:<24} mounted, but could not be read", clean(m));
     }
@@ -827,15 +836,17 @@ pub fn proc_line(p: &system::ProcStat) -> String {
 pub fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) -> String {
     let mut t = format!(
         "{}   {}   kernel {}   up {}\n",
-        s.hostname,
-        s.os,
-        s.kernel,
+        clean(&s.hostname),
+        clean(&s.os),
+        clean(&s.kernel),
         system::fmt_uptime(s.uptime_secs)
     );
     let _ = writeln!(
         t,
         "CPU     {}, {} cores, {} threads",
-        s.cpu.model, s.cpu.cores, s.cpu.threads
+        clean(&s.cpu.model),
+        s.cpu.cores,
+        s.cpu.threads
     );
     if let Some(c) = cpu_now {
         let _ = writeln!(t, "        {c:.0}% busy now");
@@ -864,7 +875,7 @@ pub fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) ->
         let temps: Vec<String> = s
             .temps
             .iter()
-            .map(|(z, c)| format!("{} {c:.0}°C", system::sensor_label(z)))
+            .map(|(z, c)| format!("{} {c:.0}°C", clean(&system::sensor_label(&clean(z)))))
             .collect();
         let _ = writeln!(t, "Temp    {}", temps.join("   "));
     }
@@ -878,7 +889,7 @@ pub fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) ->
             "  {:<9} {:>9}  {:<5} {}{temp}",
             clean(&d.name),
             human(d.size_bytes),
-            d.kind,
+            clean(&d.kind),
             clean(&d.model)
         );
         if let Some(io) = ios.iter().find(|i| i.device == d.name) {

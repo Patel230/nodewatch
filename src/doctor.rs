@@ -221,6 +221,18 @@ fn check_drive(t: &Thresholds, st: &disk::Stats, also: &[&str], out: &mut Vec<Ch
         [] => String::new(),
         a => format!(" (also mounted at {})", a.join(", ")),
     };
+    if st.size == 0 && st.used == 0 && st.avail == 0 {
+        // A zero-size drive was never measured, not a healthy 0% drive.
+        out.push(
+            Check::new(
+                format!("disk:{mount}"),
+                format!("disk {mount}"),
+                Severity::Unknown,
+            )
+            .detail("not checked: drive reported no size"),
+        );
+        return;
+    }
     out.push(
         Check::measured(
             format!("disk:{mount}"),
@@ -270,14 +282,22 @@ fn check_system(t: &Thresholds, sys: &system::SystemInfo, out: &mut Vec<Check>) 
     }
     for (sensor, c) in &sys.temps {
         let zone = sensor.split(' ').next().unwrap_or(sensor);
+        // Drive sensors warn earlier than CPUs; everything else (CPU,
+        // mainboard, GPU) uses the CPU limits.
+        let label = system::sensor_label(sensor);
+        let limits = if label.starts_with("nvme") {
+            t.drive_temp_c
+        } else {
+            t.temp_c
+        };
         out.push(
             Check::measured(
                 format!("temp:{zone}"),
-                format!("temperature {}", system::sensor_label(sensor)),
+                format!("temperature {label}"),
                 (*c, "°C"),
-                t.temp_c,
+                limits,
             )
-            .detail(format!("{c:.0}°C (warns at {:.0}°C)", t.temp_c.0))
+            .detail(format!("{c:.0}°C (warns at {:.0}°C)", limits.0))
             .advice("usually follows load; if it stays high when idle, check the fan and vents"),
         );
     }
@@ -292,6 +312,16 @@ fn check_system(t: &Thresholds, sys: &system::SystemInfo, out: &mut Vec<Check>) 
                 )
                 .detail(format!("{c:.0}°C (warns at {:.0}°C)", t.drive_temp_c.0))
                 .advice("heavy disk use heats drives; if it stays high, improve airflow"),
+            );
+        } else if d.name.starts_with("nvme") {
+            // A missing sensor is unknown, not silence.
+            out.push(
+                Check::new(
+                    format!("temp:{}", d.name),
+                    format!("temperature {}", d.name),
+                    Severity::Unknown,
+                )
+                .detail("not checked: no temperature sensor for this drive"),
             );
         }
     }
@@ -368,19 +398,20 @@ fn check_smart(t: &Thresholds, drives: &[SmartInfo], out: &mut Vec<Check>) {
             );
         }
     }
-    if let Some(first) = unread.first() {
-        let names: Vec<&str> = unread.iter().map(|d| d.device.as_str()).collect();
-        let check = Check::new("smart", "drive health", Severity::Unknown);
-        out.push(if unread.iter().any(|d| d.needs_root) {
+    // One Unknown per unread drive: one drive's reason must not be
+    // attributed to every drive.
+    for d in &unread {
+        let check = Check::new(
+            format!("smart:{}", d.device),
+            format!("health {}", d.device),
+            Severity::Unknown,
+        );
+        out.push(if d.needs_root {
             check
-                .detail(format!("not checked for {}: needs root", names.join(", ")))
+                .detail(format!("not checked for {}: needs root", d.device))
                 .next("sudo nodewatch smart", "reads drive health")
         } else {
-            check.detail(format!(
-                "not checked for {}: {}",
-                names.join(", "),
-                first.raw
-            ))
+            check.detail(format!("not checked for {}: {}", d.device, d.raw))
         });
     }
 }
@@ -389,11 +420,12 @@ pub fn count(checks: &[Check], s: Severity) -> usize {
     checks.iter().filter(|c| c.severity == s).count()
 }
 
-/// The worst verdict: "crit", "warn" or "ok".
+/// The worst verdict: "crit", "warn", "unknown" (nothing measured) or "ok".
 pub fn overall(checks: &[Check]) -> &'static str {
     match exit_code(checks) {
         2 => "crit",
         1 => "warn",
+        _ if count(checks, Severity::Ok) == 0 => "unknown",
         _ => "ok",
     }
 }
@@ -466,7 +498,9 @@ mod tests {
         );
         assert_eq!(checks.len(), 3);
         assert!(checks.iter().all(|c| c.severity == Severity::Unknown));
-        assert!(find(&checks, "smart").detail.contains("needs root"));
+        assert!(find(&checks, "smart:/dev/sda")
+            .detail
+            .contains("needs root"));
         assert_eq!(exit_code(&checks), 0, "unknown is not a failure");
         let none = check(&t, Ok(Default::default()), Err(String::new()), &[]);
         assert_eq!(find(&none, "disks").severity, Severity::Unknown);

@@ -1,9 +1,11 @@
 //! SMART health via `smartctl -H -A -i -j` (JSON). smartctl needs root for
 //! most drives; callers get `needs_root` rather than a panic.
 
+use crate::render::clean;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmartInfo {
@@ -38,7 +40,7 @@ impl SmartInfo {
         let dash = || "--".to_string();
         let mut s = format!(
             "{:<12} {:<10} temp={}  wear={}  power-on-hours={}  ({})",
-            self.device,
+            clean(&self.device),
             self.label(),
             self.temperature_c
                 .map(|t| format!("{t:.0}°C"))
@@ -47,10 +49,10 @@ impl SmartInfo {
             self.power_on_hours
                 .map(|h| h.to_string())
                 .unwrap_or_else(dash),
-            self.raw
+            clean(&self.raw)
         );
         for w in &self.warnings {
-            s.push_str(&format!("\n             warning: {w}"));
+            s.push_str(&format!("\n             warning: {}", clean(w)));
         }
         s
     }
@@ -66,22 +68,57 @@ const EXIT_WARNINGS: [(i32, &str); 5] = [
     (1 << 7, "the self-test log contains errors"),
 ];
 
-/// Query one device.
+/// Query one device, with a bound: a hung smartctl must not hang
+/// doctor/report/smart. stderr is kept for `needs_root` detection.
 pub fn query(device: &str) -> SmartInfo {
-    match Command::new("smartctl")
+    let mut child = match Command::new("smartctl")
         .args(["-H", "-A", "-i", "-j", "--", device])
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(out) => parse(device, out.status.code(), &out.stdout),
-        Err(e) => SmartInfo {
-            raw: match e.kind() {
-                std::io::ErrorKind::NotFound => NOT_INSTALLED.into(),
-                _ => format!("could not run smartctl: {e}"),
-            },
-            ..parse(device, None, b"")
-        },
+        Ok(c) => c,
+        Err(e) => {
+            return SmartInfo {
+                raw: match e.kind() {
+                    std::io::ErrorKind::NotFound => NOT_INSTALLED.into(),
+                    _ => format!("could not run smartctl: {e}"),
+                },
+                ..parse(device, None, b"", b"")
+            };
+        }
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return SmartInfo {
+                    raw: "smartctl timed out".into(),
+                    ..parse(device, None, b"", b"")
+                };
+            }
+            Err(_) => break None,
+        }
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(mut so) = child.stdout.take() {
+        use std::io::Read;
+        let _ = so.read_to_end(&mut stdout);
     }
+    if let Some(mut se) = child.stderr.take() {
+        use std::io::Read;
+        let _ = se.read_to_end(&mut stderr);
+    }
+    let code = status.and_then(|s| s.code());
+    parse(device, code, &stdout, &stderr)
 }
 
 const NOT_INSTALLED: &str = "smartctl is not installed; install smartmontools";
@@ -89,7 +126,7 @@ const NOT_INSTALLED: &str = "smartctl is not installed; install smartmontools";
 /// Interpret smartctl's output. The exit status is a bitmask in which
 /// non-zero often means "drive has problems", not "could not read", so the
 /// JSON is always used and the status only adds to it.
-fn parse(device: &str, code: Option<i32>, stdout: &[u8]) -> SmartInfo {
+fn parse(device: &str, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> SmartInfo {
     let v: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
     let code_bits = code.unwrap_or(0);
 
@@ -103,9 +140,12 @@ fn parse(device: &str, code: Option<i32>, stdout: &[u8]) -> SmartInfo {
         .and_then(|m| m.as_array())
         .map(|m| m.iter().filter_map(|x| x.get("string")?.as_str()).collect())
         .unwrap_or_default();
-    let needs_root = messages
-        .iter()
-        .any(|m| m.contains("Permission denied") || m.contains("Operation not permitted"));
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let denied = |s: &str| s.contains("Permission denied") || s.contains("Operation not permitted");
+    // An open-failure exit bit (1) with permission-looking stderr is root,
+    // even when stdout's JSON carries no message.
+    let needs_root =
+        messages.iter().any(|m| denied(m)) || code_bits & 1 != 0 && denied(&stderr_text);
 
     let raw = match (messages.first(), code) {
         (Some(m), _) => m.to_string(),
@@ -143,7 +183,10 @@ fn parse(device: &str, code: Option<i32>, stdout: &[u8]) -> SmartInfo {
 /// SATA/SCSI/USB disks and NVMe namespaces, given a name from /sys/block
 /// (which never lists partitions).
 fn has_smart(name: &str) -> bool {
-    name.starts_with("sd") || name.starts_with("nvme")
+    name.starts_with("sd")
+        || name.starts_with("nvme")
+        || name.starts_with("mmcblk")
+        || name.starts_with("xvda")
 }
 
 /// Whole disks worth asking smartctl about, as /dev paths.
@@ -174,9 +217,23 @@ pub fn all() -> Vec<SmartInfo> {
                 std::thread::spawn(move || query(&d))
             })
             .collect();
-        for h in handles {
-            if let Ok(info) = h.join() {
-                out.push(info);
+        for (h, device) in handles.into_iter().zip(chunk) {
+            match h.join() {
+                Ok(info) => out.push(info),
+                Err(_) => {
+                    // A panicked worker must not silently drop a drive.
+                    out.push(SmartInfo {
+                        device: device.clone(),
+                        passed: None,
+                        temperature_c: None,
+                        power_on_hours: None,
+                        wear_pct: None,
+                        needs_root: false,
+                        warnings: Vec::new(),
+                        raw: "smartctl query failed".into(),
+                        status: "unavailable".into(),
+                    });
+                }
             }
         }
     }
@@ -214,7 +271,7 @@ mod tests {
 
     #[test]
     fn healthy_nvme() {
-        let i = parse("/dev/nvme0n1", Some(0), HEALTHY_NVME.as_bytes());
+        let i = parse("/dev/nvme0n1", Some(0), HEALTHY_NVME.as_bytes(), b"");
         assert_eq!(i.label(), "PASSED");
         assert_eq!(i.temperature_c, Some(41.0));
         assert_eq!(i.power_on_hours, Some(9123));
@@ -224,16 +281,16 @@ mod tests {
     #[test]
     fn failing_disk_is_failed_not_needs_root() {
         let json = br#"{"smart_status": {"passed": false}}"#;
-        assert_eq!(parse("/dev/sda", Some(8), json).label(), "FAILED");
+        assert_eq!(parse("/dev/sda", Some(8), json, b"").label(), "FAILED");
         // Bit 3 alone is enough, even without usable JSON.
-        let i = parse("/dev/sda", Some(8), b"");
+        let i = parse("/dev/sda", Some(8), b"", b"");
         assert_eq!(i.label(), "FAILED");
         assert!(!i.needs_root);
     }
     #[test]
     fn old_errors_keep_the_verdict_and_warn() {
         let json = br#"{"smart_status": {"passed": true}}"#;
-        let i = parse("/dev/sda", Some(1 << 6), json);
+        let i = parse("/dev/sda", Some(1 << 6), json, b"");
         assert_eq!(i.label(), "PASSED");
         assert_eq!(i.warnings.len(), 1);
         assert!(i.line().contains("error log"));
@@ -243,7 +300,7 @@ mod tests {
         let json = br#"{"smartctl": {"messages": [{"string":
             "Smartctl open device: /dev/sda failed: Permission denied",
             "severity": "error"}], "exit_status": 2}}"#;
-        let i = parse("/dev/sda", Some(2), json);
+        let i = parse("/dev/sda", Some(2), json, b"");
         assert!(i.needs_root);
         assert!(i.label().contains("root"));
     }
@@ -252,14 +309,26 @@ mod tests {
         let json = br#"{"smartctl": {"messages": [{"string":
             "Smartctl open device: /dev/sdz failed: No such device",
             "severity": "error"}], "exit_status": 2}}"#;
-        let i = parse("/dev/sdz", Some(2), json);
+        let i = parse("/dev/sdz", Some(2), json, b"");
         assert!(!i.needs_root);
         assert_eq!(i.label(), "--");
         assert!(i.line().contains("No such device"));
     }
     #[test]
+    fn permission_on_stderr_needs_root() {
+        let i = parse(
+            "/dev/sda",
+            Some(1),
+            b"",
+            b"Smartctl open device: Permission denied",
+        );
+        assert!(i.needs_root);
+    }
+    #[test]
     fn nvme_and_sd_disks_are_queried() {
-        assert!(has_smart("nvme0n1") && has_smart("sda"));
+        assert!(
+            has_smart("nvme0n1") && has_smart("sda") && has_smart("mmcblk0") && has_smart("xvda1")
+        );
         assert!(!has_smart("loop0") && !has_smart("dm-0") && !has_smart("zram0"));
     }
     #[test]

@@ -140,6 +140,62 @@ impl Drop for Job {
     }
 }
 
+type RefreshPayload = Result<
+    (
+        Vec<Stats>,
+        Vec<String>,
+        Option<crate::system::SystemInfo>,
+        Vec<crate::system::IoStat>,
+    ),
+    String,
+>;
+
+/// A slow refresh (disk readings, system info) running off the UI
+/// thread, so keys never block on a /proc or /sys walk.
+struct Refresh {
+    rx: Receiver<RefreshPayload>,
+}
+
+impl Refresh {
+    fn start() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let readings = crate::disk::readings();
+            let sys = crate::system::SystemInfo::load_all().ok();
+            let _ = tx.send(match readings {
+                Ok(r) => Ok((
+                    r.mounts,
+                    r.failed.into_iter().map(|(m, _)| m).collect(),
+                    sys,
+                    crate::system::disk_io(),
+                )),
+                Err(e) => Err(format!("{e:#}")),
+            });
+        });
+        Self { rx }
+    }
+}
+
+/// A deletion running off the UI thread.
+struct Delete {
+    rx: Receiver<commands::Output>,
+}
+
+impl Delete {
+    fn start(cands: Vec<Candidate>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = commands::prune_applied(&prune::apply_all(
+                &cands,
+                prune::Caller::Tui,
+                crate::stop::flag(),
+            ));
+            let _ = tx.send(out);
+        });
+        Self { rx }
+    }
+}
+
 /// The last finished walk of one mount.
 struct ScanResult {
     at: Instant,
@@ -162,6 +218,8 @@ struct App {
     cpu_ticks: Option<(u64, u64)>,
     cpu_now: Option<f64>,
     ios: Vec<crate::system::IoStat>,
+    refresh: Option<Refresh>,
+    delete: Option<Delete>,
     cmd_line: String,
     cmd_output: Vec<String>,
     /// First line of cmd_output on screen.
@@ -196,6 +254,8 @@ impl App {
             cpu_ticks: None,
             cpu_now: None,
             ios: Vec::new(),
+            refresh: None,
+            delete: None,
             cmd_line: String::new(),
             cmd_output: Vec::new(),
             scroll: 0,
@@ -209,17 +269,38 @@ impl App {
         }
     }
 
-    /// Refresh the fast readings, and start a top-dirs walk if one is due.
+    /// Kick off a background refresh of the fast readings. The UI thread
+    /// only applies results from `poll_refresh`, so keys never block
+    /// on a /proc or /sys walk.
     fn refresh(&mut self) {
-        let r = crate::disk::readings().unwrap_or_default();
-        self.unread = r.failed.into_iter().map(|(m, _)| m).collect();
-        self.stats = r.mounts;
-        self.stats.retain(|s| s.alias_of.is_none());
+        if self.refresh.is_none() {
+            self.refresh = Some(Refresh::start());
+        }
+        self.ensure_scan(false);
+    }
+
+    fn poll_refresh(&mut self) {
+        let Some(refresh) = &self.refresh else { return };
+        let got = match refresh.rx.try_recv() {
+            Ok(got) => got,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => return,
+        };
+        self.refresh = None;
+        let Ok((mut mounts, unread, sys, ios)) = got else {
+            return;
+        };
+        mounts.retain(|s| s.alias_of.is_none());
+        self.stats = mounts;
+        self.unread = unread;
         if self.selected >= self.stats.len() {
             self.selected = 0;
         }
         self.last = Instant::now();
-        self.sys = crate::system::SystemInfo::load_all().ok();
+        self.sys = sys;
+        self.ios = ios;
+        // Process sample on the UI thread: it is cheap relative to the
+        // disk/system walks above and keeps the sampler's window honest.
         if let Some(procs) = self.sampler.sample(50) {
             self.procs = Some(procs);
             let ticks = crate::system::cpu_ticks();
@@ -231,7 +312,6 @@ impl App {
         } else if self.cpu_ticks.is_none() {
             self.cpu_ticks = crate::system::cpu_ticks();
         }
-        self.ios = crate::system::disk_io();
         self.ensure_scan(false);
     }
 
@@ -246,6 +326,8 @@ impl App {
     /// stops the walk of a drive that is no longer selected.
     fn ensure_scan(&mut self, force: bool) {
         if self.tab != Tab::Disks {
+            // Leaving the Drives tab stops a walk started there.
+            self.scan = None;
             return;
         }
         let Some(mount) = self.selected_mount().map(str::to_string) else {
@@ -390,20 +472,46 @@ impl App {
         }
     }
 
-    /// Carry out a confirmed prune. Blocks until done; true if it ran.
-    fn run_delete(&mut self) -> bool {
-        let Some(cands) = self.deleting.take() else {
-            return false;
+    /// Start a confirmed deletion on a worker. Non-blocking.
+    fn start_delete(&mut self) {
+        if let Some(cands) = self.deleting.take() {
+            self.delete = Some(Delete::start(cands));
+        }
+    }
+
+    fn poll_delete(&mut self) {
+        let Some(del) = &self.delete else { return };
+        let out = match del.rx.try_recv() {
+            Ok(out) => out,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.delete = None;
+                self.set_output("deletion stopped unexpectedly");
+                return;
+            }
         };
-        let out = commands::prune_applied(&prune::apply_all(
-            &cands,
-            prune::Caller::Tui,
-            crate::stop::flag(),
-        ));
+        self.delete = None;
         self.set_output(&match out.warning {
             Some(w) => format!("{}warning: {w}", out.text),
             None => out.text,
         });
+        self.refresh();
+    }
+
+    /// Carry out a confirmed prune. Test helper: start a worker and
+    /// wait for it, mirroring what the loop does via `poll_delete`.
+    #[cfg(test)]
+    fn run_delete(&mut self) -> bool {
+        if self.deleting.is_none() && self.delete.is_none() {
+            return false;
+        }
+        self.start_delete();
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.delete.is_some() {
+            assert!(Instant::now() < end, "deletion never finished");
+            self.poll_delete();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         true
     }
 
@@ -472,16 +580,12 @@ fn run_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) ->
     while !app.quit && !crate::stop::requested() {
         app.poll_scan();
         app.poll_job();
-        term.draw(|f| draw(f, app))?;
-        if app.run_delete() {
-            // Keys pressed meanwhile were not meant for the normal screen,
-            // where they do something else.
-            while event::poll(Duration::ZERO)? {
-                event::read()?;
-            }
-            app.refresh();
-            continue;
+        app.poll_refresh();
+        app.poll_delete();
+        if app.deleting.is_some() {
+            app.start_delete();
         }
+        term.draw(|f| draw(f, app))?;
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(k) = event::read()? {
                 if k.kind != KeyEventKind::Release {
@@ -609,7 +713,7 @@ fn draw(f: &mut Frame, app: &App) {
     }
     let dim = Style::default().fg(Color::DarkGray);
     let footer = Paragraph::new(footer(app));
-    let asking = app.pending_prune.is_some() || app.deleting.is_some();
+    let asking = app.pending_prune.is_some() || app.delete.is_some() || app.deleting.is_some();
     f.render_widget(
         footer.style(if asking {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -645,8 +749,8 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn footer(app: &App) -> String {
-    if app.deleting.is_some() {
-        "deleting… this can take minutes and cannot be cancelled".into()
+    if app.delete.is_some() {
+        "deleting… (Ctrl-C stops after the current item)".into()
     } else if app.pending_prune.is_some() {
         format!(
             "type yes + Enter to DELETE, Esc to cancel: {}",
@@ -1036,7 +1140,9 @@ mod tests {
 
     #[test]
     fn prune_deletes_only_after_yes() {
-        let dir = std::env::temp_dir().join(format!("nodewatch-prune-{}", std::process::id()));
+        let base = std::fs::canonicalize("/tmp").unwrap();
+        let dir = base.join(format!(".tmpnodewatch-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cands = vec![Candidate {
             action: Action::StaleTmp {

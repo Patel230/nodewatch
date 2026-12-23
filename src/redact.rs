@@ -4,16 +4,25 @@
 const MASK: &str = "***";
 
 /// How well-known kinds of access token start.
-const TOKEN_STARTS: [&str; 10] = [
+const TOKEN_STARTS: [&str; 19] = [
     "ghp_",
     "gho_",
     "ghs_",
+    "ghr_",
+    "ghu_",
     "github_pat_",
     "glpat-",
     "sk-",
     "xoxb-",
     "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
     "AKIA",
+    "ASIA",
+    "dop_",
+    "hf_",
+    "npm_",
     "eyJ",
 ];
 /// Shorter words that start like a token are just words.
@@ -51,20 +60,39 @@ fn is_secret(name: &str) -> bool {
         "token",
         "apikey",
     ];
-    let whole = ["pass", "pwd", "credential", "credentials"];
-    parts
-        .iter()
-        .any(|p| ends.iter().any(|e| p.ends_with(e)) || whole.contains(&p.as_str()))
+    // Bare names that hold secrets; `token2`, `api_key1` etc. reduce to
+    // these once trailing digits are stripped.
+    let bare = [
+        "key",
+        "auth",
+        "authorization",
+        "access",
+        "bearer",
+        "cookie",
+        "session",
+        "sid",
+        "jwt",
+        "cred",
+        "credentials",
+    ];
+    let hit = |p: &str| {
+        let p = p.trim_end_matches(|c: char| c.is_ascii_digit());
+        ends.iter().any(|e| p.ends_with(e)) || ["pass", "pwd"].contains(&p) || bare.contains(&p)
+    };
+    parts.iter().any(|p| hit(p))
         || parts
             .windows(2)
             .any(|w| w[1] == "key" && ["api", "access", "private", "auth"].contains(&&*w[0]))
 }
 
-/// `user:password`, but not `1000:1000`.
+/// `user:password`. A uid:gid pair (`1000:1000`, both plain integers
+/// with no other characters) is not a password and stays readable.
 fn mask_login(s: &str) -> Option<String> {
     let (user, pass) = s.split_once(':')?;
-    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
-    let ids = digits(user) && digits(pass); // also true if both are empty
+    let ids = !user.is_empty()
+        && !pass.is_empty()
+        && user.chars().all(|c| c.is_ascii_digit())
+        && pass.chars().all(|c| c.is_ascii_digit());
     (!pass.is_empty() && !ids).then(|| format!("{user}:{MASK}"))
 }
 
@@ -74,13 +102,25 @@ pub fn redact(args: &[String]) -> String {
         Secret,
         Login,
     }
-    let sshpass = args.first().is_some_and(|a| a.ends_with("sshpass"));
+    // `sshpass` may sit behind sudo/env/sh -c; anywhere as a leading
+    // command token, not just argv[0].
+    let sshpass = args
+        .iter()
+        .any(|a| a.ends_with("sshpass") && !a.contains('='));
     let mut next = Next::Show;
     let mut out: Vec<String> = Vec::new();
     for a in args {
-        let is_option = a.starts_with("--") || a.starts_with('-') && a.chars().count() == 2;
+        // Only long --flags are exempt from being a secret value; a
+        // short -x is a common password.
+        let is_option = a.starts_with("--");
         match std::mem::replace(&mut next, Next::Show) {
             Next::Secret if !is_option => {
+                // `Bearer` as its own argument: the secret follows it.
+                if a.eq_ignore_ascii_case("Bearer") {
+                    next = Next::Secret;
+                    out.push(a.clone());
+                    continue;
+                }
                 out.push(MASK.into());
                 continue;
             }
@@ -101,8 +141,8 @@ pub fn redact(args: &[String]) -> String {
         out.push(match value {
             // The whole argument, spaces included.
             Some(_) if named && is_secret(name) => format!("{name}={MASK}"),
-            Some(v) if name == "--user" => match mask_login(v) {
-                Some(m) => format!("--user={m}"),
+            Some(v) if name == "--user" || name == "-u" => match mask_login(v) {
+                Some(m) => format!("{name}={m}"),
                 None => a.clone(),
             },
             None if name == "-u" || name == "--user" => {
@@ -119,10 +159,18 @@ pub fn redact(args: &[String]) -> String {
                 a.clone()
             }
             None if sshpass && name.starts_with("-p") => format!("-p{MASK}"),
+            None if name.starts_with("-p") && is_secret_flag(name) => {
+                format!("-p{MASK}")
+            }
             _ => redact_text(a),
         });
     }
     out.join(" ")
+}
+
+/// `-pVALUE` attached short-option secrets (mysql -p, etc.).
+fn is_secret_flag(name: &str) -> bool {
+    name.len() > 2 && name.starts_with("-p")
 }
 
 /// Mask secrets inside free text: URLs, headers, form data, JSON, `a=b,c=d`
@@ -136,13 +184,38 @@ fn redact_text(s: &str) -> String {
     let is_end = |ch: char| ch.is_whitespace() || "&,;}\"'".contains(ch);
     let starts = |i: usize, p: &str| p.chars().enumerate().all(|(k, x)| at(i + k) == Some(x));
     // End of the value starting at `v`, and where its text begins.
+    // Backslash escapes keep a quoted value together, and `\ ` does not
+    // end an unquoted one.
     let value = |v: usize| -> (usize, usize) {
         match at(v).filter(|q| is_quote(*q)) {
             Some(q) => {
-                let end = (v + 1..n).find(|i| c[*i] == q).unwrap_or(n);
-                (v + 1, end)
+                let mut i = v + 1;
+                while i < n {
+                    if c[i] == '\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if c[i] == q {
+                        break;
+                    }
+                    i += 1;
+                }
+                (v + 1, i)
             }
-            None => (v, (v..n).find(|i| is_end(c[*i])).unwrap_or(n)),
+            None => {
+                let mut i = v;
+                while i < n {
+                    if c[i] == '\\' && i + 1 < n {
+                        i += 2;
+                        continue;
+                    }
+                    if is_end(c[i]) {
+                        break;
+                    }
+                    i += 1;
+                }
+                (v, i)
+            }
         }
     };
     let mut out = String::new();
@@ -172,14 +245,46 @@ fn redact_text(s: &str) -> String {
             continue;
         }
         let end = (i..n).find(|k| !is_name(c[*k])).unwrap_or(n);
-        let name: String = c[i..end].iter().collect();
-        if end - i >= TOKEN_LEN && TOKEN_STARTS.iter().any(|t| name.starts_with(t)) {
+        let mut name: String = c[i..end].iter().collect();
+        // `-HAuthorization: ...` in one argument: the header name
+        // follows the `-H` flag letter.
+        if let Some(rest) = name.strip_prefix("-H") {
+            name = rest.to_string();
+        } else if name.len() > 1
+            && name.starts_with('H')
+            && is_secret(&name[1..])
+            && name[1..].chars().next().is_some_and(|ch| ch.is_uppercase())
+        {
+            name = name[1..].to_string();
+        }
+        // A known token prefix anywhere in the token, not only at the
+        // start (e.g. `x=foo-ghp_...`).
+        if end - i >= TOKEN_LEN && TOKEN_STARTS.iter().any(|t| name.contains(t)) {
             out.push_str(MASK);
             i = end;
             continue;
         }
-        let in_query = i > 0 && "?&".contains(c[i - 1]);
-        let param = ["key", "sig", "signature", "auth", "code"];
+        // Userinfo without a scheme: `user:pass@host`.
+        if at(end) == Some('@') && name.contains(':') {
+            let (user, _pass) = name.split_once(':').unwrap();
+            out.push_str(&format!("{user}:{MASK}"));
+            i = end;
+            continue;
+        }
+        let in_query = i > 0 && "?&,".contains(c[i - 1]);
+        let param = [
+            "key",
+            "sig",
+            "signature",
+            "auth",
+            "code",
+            "bearer",
+            "session",
+            "sid",
+            "jwt",
+            "access",
+            "token",
+        ];
         let secret =
             is_secret(&name) || in_query && param.contains(&name.to_ascii_lowercase().as_str());
         // name=value, name: value, "name": "value"
@@ -190,15 +295,26 @@ fn redact_text(s: &str) -> String {
             while c[sep] == ':' && at(v) == Some(' ') {
                 v += 1;
             }
-            if name.to_ascii_lowercase().ends_with("authorization") {
-                // The scheme and what follows, up to the end of the header.
+            if secret && !starts(sep, "://") {
+                // Header values with a scheme (`Bearer <token>`,
+                // `Basic <token>`) hide everything to the end of the
+                // header, not just the scheme word.
                 let (from, _) = value(v);
-                let stop = (from..n)
-                    .find(|k| is_quote(c[*k]) || c[*k] == '\n')
-                    .unwrap_or(n);
-                hide = Some((from, stop));
-            } else if secret && !starts(sep, "://") {
-                hide = Some(value(v));
+                let rest: String = c[from..].iter().collect();
+                let word = rest
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let scheme = matches!(word.as_str(), "bearer" | "basic" | "token" | "digest");
+                if scheme && rest.len() > word.len() {
+                    let stop = (from..n)
+                        .find(|k| is_quote(c[*k]) || c[*k] == '\n')
+                        .unwrap_or(n);
+                    hide = Some((from, stop));
+                } else {
+                    hide = Some(value(v));
+                }
             }
         } else if secret && name.starts_with('-') && at(end).is_some_and(char::is_whitespace) {
             // `--token abc` in a quoted command
@@ -233,6 +349,21 @@ mod tests {
     #[test]
     fn secrets_are_masked() {
         for args in [
+            &["x", "--key", "HIDE"][..],
+            &["x", "--auth", "HIDE"][..],
+            &["x", "--token2", "HIDE"][..],
+            &["x", "--token", "-a"][..],
+            &["x", "--token", "Bearer", "HIDE"][..],
+            &["sudo", "sshpass", "-p", "HIDE", "ssh"][..],
+            &["env", "sshpass", "-pHIDE", "ssh"][..],
+            &["mysql", "-pHIDE"][..],
+            &["curl", "-u=me:HIDE"][..],
+            &["curl", "-d", "a=1,key=HIDE"][..],
+            &["curl", "-H", "Cookie: session=HIDE"][..],
+            &["curl", "-H", "X-Auth: Bearer HIDE"][..],
+            &["curl", "https://h/?bearer=HIDE"][..],
+            &["x", "hf_abcdefghijklmnopqrstuvwxyz"][..],
+            &["x", "foo-ghp_abcdefghijklmnopqrstuvwxyz"][..],
             &["x", "--token", "HIDE"][..],
             &["x", "--token", "-HIDE"],
             &["x", "--password", "HIDE HIDE HIDE", "-v"],

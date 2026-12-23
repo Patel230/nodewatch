@@ -121,8 +121,11 @@ impl Shared<'_> {
     fn size(&self, md: &Metadata) -> u64 {
         let id = file_id(md);
         if let Some((dev, ino, links)) = id {
-            if links > 1 && !md.is_dir() && !self.linked.lock().unwrap().insert((dev, ino)) {
-                return 0;
+            if links > 1 && !md.is_dir() {
+                let mut linked = self.linked.lock().unwrap_or_else(|e| e.into_inner());
+                if !linked.insert((dev, ino)) {
+                    return 0;
+                }
             }
         }
         allocated(md)
@@ -180,7 +183,7 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
         opts,
         cancel,
         progress,
-        root_dev: device(&root_md),
+        root_dev: device_of_path(&root),
         linked: Mutex::new(HashSet::new()),
     };
 
@@ -202,7 +205,7 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
         match fs::symlink_metadata(&path) {
             Ok(md) if md.is_dir() => {
                 // Other drives and /proc are mounted here, not stored here.
-                if device(&md) == shared.root_dev {
+                if device_of_path(&path) == shared.root_dev {
                     children.push(path);
                 }
             }
@@ -220,7 +223,9 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
         }
     }
 
-    let root_files_complete = !found.stopped;
+    // An unreadable root entry leaves root_files_complete false, even if
+    // no child was cut short.
+    let root_files_complete = !found.stopped && found.unreadable.count == 0;
     let next = AtomicUsize::new(0);
     let workers: Vec<Found> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..opts.threads.max(1).min(children.len()))
@@ -234,7 +239,7 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     for w in workers {
         found.bytes += w.bytes;
@@ -313,11 +318,7 @@ fn walk(top: &Path, shared: &Shared, out: &mut Found) {
                     .is_some_and(|x| x.kind() == std::io::ErrorKind::NotFound);
                 if !vanished {
                     out.missed(e.path());
-                    // Reported at the depth of the folder that failed.
-                    open.truncate((e.depth() + 1).min(max_depth));
-                    for i in &open {
-                        out.dirs[*i].complete = false;
-                    }
+                    mark_incomplete(out, e.path(), top);
                 }
                 continue;
             }
@@ -330,16 +331,14 @@ fn walk(top: &Path, shared: &Shared, out: &mut Found) {
                     .is_none_or(|x| x.kind() != std::io::ErrorKind::NotFound)
                 {
                     out.missed(Some(entry.path()));
-                    for i in &open {
-                        out.dirs[*i].complete = false;
-                    }
+                    mark_incomplete(out, Some(entry.path()), top);
                 }
                 continue;
             }
         };
         if md.is_dir() {
             // Mountpoints are yielded but not entered.
-            if device(&md) != shared.root_dev {
+            if device_of_path(entry.path()) != shared.root_dev {
                 continue;
             }
             if depth < max_depth {
@@ -383,6 +382,30 @@ fn walk(top: &Path, shared: &Shared, out: &mut Found) {
     }
 }
 
+/// Mark every listed folder containing `path` incomplete. `open` still
+/// reflects the previous entry's ancestry, so match by path prefix
+/// instead; `top` itself is the fallback when the failure is above it.
+fn mark_incomplete(out: &mut Found, path: Option<&Path>, top: &Path) {
+    let mut marked = false;
+    if let Some(p) = path {
+        for d in &mut out.dirs {
+            if p.starts_with(Path::new(&d.path)) {
+                d.complete = false;
+                marked = true;
+            }
+        }
+    }
+    if !marked {
+        if let Some(d) = out
+            .dirs
+            .iter_mut()
+            .find(|d| d.path == top.to_string_lossy())
+        {
+            d.complete = false;
+        }
+    }
+}
+
 fn note_error(found: &mut Found, e: &std::io::Error, path: &Path) {
     if e.kind() != std::io::ErrorKind::NotFound {
         found.missed(Some(path));
@@ -407,10 +430,37 @@ pub fn file_id(md: &Metadata) -> Option<(u64, u64, u64)> {
 
 #[cfg(not(unix))]
 pub fn allocated(md: &Metadata) -> u64 {
+    // No allocated-block count off Unix; apparent size is the best known,
+    // and hardlink dedup is unavailable (file_id is None).
     if md.is_file() {
         md.len()
     } else {
         0
+    }
+}
+#[cfg(unix)]
+pub fn device_of_path(path: &Path) -> u64 {
+    fs::metadata(path).map(|md| device(&md)).unwrap_or(0)
+}
+#[cfg(not(unix))]
+pub fn device_of_path(path: &Path) -> u64 {
+    // No device id off Unix; identify the volume by its root component
+    // (Windows drive letter, else the first path component) so a scan
+    // does not walk across volumes.
+    use std::path::Component;
+    match path.components().next() {
+        Some(Component::Prefix(p)) => {
+            let s = p.as_os_str().to_string_lossy();
+            s.bytes()
+                .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64))
+        }
+        Some(Component::RootDir) => 1,
+        Some(c) => {
+            let s = c.as_os_str().to_string_lossy();
+            s.bytes()
+                .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64))
+        }
+        None => 0,
     }
 }
 #[cfg(not(unix))]
