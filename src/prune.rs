@@ -504,45 +504,58 @@ fn purge_one(qdir: &Path, name: &str) -> Result<u64> {
     {
         bail!("skipped: it changed while checking");
     }
-    let bytes = tree.bytes;
-    let root = format!("{}", p.display());
-    let path_cstr = std::ffi::CString::new(root.as_bytes())
-        .map_err(|_| anyhow::anyhow!("path contains a NUL byte"))?;
-    let fd = unsafe {
-        libc::open(
-            path_cstr.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        bail!("skipped: cannot anchor it for deletion");
-    }
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-    let dir = unsafe { fs::File::from_raw_fd(fd) };
-    if dir
-        .metadata()
-        .ok()
-        .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
-        != tree.root_id
+    // The `if !cfg!` guard above already bails off Linux, but name
+    // resolution needs a real `#[cfg]`: the fd-anchored deletion below
+    // uses `libc`, `std::os::unix` and `/proc/self/fd`, which do not
+    // exist on other targets. Gate the whole block like `apply()` does.
+    #[cfg(target_os = "linux")]
     {
-        bail!("skipped: it changed while checking");
-    }
-    let is_dir = dir.metadata().is_ok_and(|m| m.is_dir());
-    let fd_root = format!("/proc/self/fd/{}", dir.as_raw_fd());
-    let result: Result<()> = if !is_dir {
-        fs::remove_file(&fd_root).map(|_| ()).map_err(Into::into)
-    } else {
-        remove_tree_fd(&fd_root, &tree)
-    };
-    if let Err(e) = result {
-        let left = walkdir::WalkDir::new(&p).into_iter().flatten().count() as u64;
-        return Err(if left < tree.entries {
-            e.context(Partly)
+        let bytes = tree.bytes;
+        let root = format!("{}", p.display());
+        let path_cstr = std::ffi::CString::new(root.as_bytes())
+            .map_err(|_| anyhow::anyhow!("path contains a NUL byte"))?;
+        let fd = unsafe {
+            libc::open(
+                path_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            bail!("skipped: cannot anchor it for deletion");
+        }
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        let dir = unsafe { fs::File::from_raw_fd(fd) };
+        if dir
+            .metadata()
+            .ok()
+            .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+            != tree.root_id
+        {
+            bail!("skipped: it changed while checking");
+        }
+        let is_dir = dir.metadata().is_ok_and(|m| m.is_dir());
+        let fd_root = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let result: Result<()> = if !is_dir {
+            fs::remove_file(&fd_root).map(|_| ()).map_err(Into::into)
         } else {
-            e
-        });
+            remove_tree_fd(&fd_root, &tree)
+        };
+        if let Err(e) = result {
+            let left = walkdir::WalkDir::new(&p).into_iter().flatten().count() as u64;
+            return Err(if left < tree.entries {
+                e.context(Partly)
+            } else {
+                e
+            });
+        }
+        Ok(bytes)
     }
-    Ok(bytes)
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Unreachable: the guard above bails off Linux. Kept so the
+        // function still returns a value on every target.
+        unreachable!("purge_one only runs on Linux")
+    }
 }
 
 /// Removal started and then failed.
@@ -1365,7 +1378,11 @@ mod tests {
             plan.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
             [old_name.as_str()]
         );
-        let applied = purge_quarantine(&[old_name.clone()], Caller::Cli, &AtomicBool::new(false));
+        let applied = purge_quarantine(
+            std::slice::from_ref(&old_name),
+            Caller::Cli,
+            &AtomicBool::new(false),
+        );
         assert!(applied.results[0].deleted, "{:?}", applied.results);
         assert!(!qdir.join(&old_name).exists());
         assert!(qdir.join(&fresh_name).exists(), "fresh item kept");

@@ -66,7 +66,7 @@ fn parse_addr(field: &str) -> Option<(bool, String, u16)> {
         // Each 4-byte word is little-endian: reverse the word, then read
         // the two 16-bit groups in network order.
         let mut groups = [0u16; 8];
-        for (w, word) in bytes.chunks_exact(4).enumerate() {
+        for (w, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let net = [word[3], word[2], word[1], word[0]];
             groups[w * 2] = u16::from(net[0]) << 8 | u16::from(net[1]);
             groups[w * 2 + 1] = u16::from(net[2]) << 8 | u16::from(net[3]);
