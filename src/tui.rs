@@ -11,9 +11,16 @@
 //! by id before touching anything, exactly like the CLI.
 
 use std::collections::HashSet;
-use std::io::{self as std_io, IsTerminal, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::io::IsTerminal;
+use std::io::{self as std_io, Read, Write};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::disk::human;
 use crate::doctor::{self, Check, Severity};
@@ -348,6 +355,7 @@ impl Frame {
     }
 }
 
+#[cfg(unix)]
 fn term_size() -> (usize, usize) {
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
@@ -359,9 +367,11 @@ fn term_size() -> (usize, usize) {
     }
 }
 
+#[cfg(unix)]
 struct RawMode {
     orig: libc::termios,
 }
+#[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
         unsafe {
@@ -370,6 +380,7 @@ impl Drop for RawMode {
     }
 }
 
+#[cfg(unix)]
 fn enter_raw() -> Option<RawMode> {
     unsafe {
         let mut t: libc::termios = std::mem::zeroed();
@@ -388,6 +399,7 @@ fn enter_raw() -> Option<RawMode> {
     }
 }
 
+#[cfg(unix)]
 fn read_key(timeout: Duration) -> Option<Key> {
     if timeout.is_zero() {
         return None;
@@ -833,6 +845,7 @@ impl App {
         }
     }
 
+    #[cfg(unix)]
     fn draw(&mut self, out: &mut impl Write, prev: &mut Frame) -> std_io::Result<()> {
         let (cols, rows) = term_size();
         if cols != prev.cols || rows != prev.rows {
@@ -1670,6 +1683,7 @@ impl App {
     }
 
     /// Send a signal to a process, only after the confirm dialog.
+    #[cfg(unix)]
     fn do_signal(&mut self, pid: u32, sig: i32) {
         let name = sig_name(sig);
         let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
@@ -1685,6 +1699,15 @@ impl App {
             );
         }
         self.pending_signal = None;
+    }
+
+    /// Non-Unix (Windows): no signal layer, so report it and do nothing.
+    #[cfg(not(unix))]
+    fn do_signal(&mut self, _pid: u32, _sig: i32) {
+        self.msg(
+            "signals are not supported on this platform".into(),
+            Kind::Error,
+        );
     }
 
     fn handle(&mut self, key: Key, out: &mut impl Write) {
@@ -1888,6 +1911,7 @@ impl App {
 
 /// Run the TUI. Returns true if it ran (terminal present), false if the
 /// caller should fall back to plain streaming.
+#[cfg(unix)]
 pub fn run(interval: Duration) -> bool {
     if !std_io::stdin().is_terminal() || !std_io::stdout().is_terminal() {
         return false;
@@ -1936,6 +1960,13 @@ pub fn run(interval: Duration) -> bool {
     let _ = write!(out, "{ESC}[?1000l{ESC}[?1006l{ESC}[?25h{ESC}[2J{ESC}[H");
     let _ = out.flush();
     true
+}
+
+/// Non-Unix (Windows): no raw-mode/poll terminal layer, so the TUI is
+/// unavailable; the caller falls back to streaming.
+#[cfg(not(unix))]
+pub fn run(_interval: Duration) -> bool {
+    false
 }
 
 #[cfg(test)]

@@ -235,6 +235,7 @@ fn cpu_usage_from_line(line: &str) -> Option<f64> {
     Some((1.0 - (vals[3] + vals[4]) as f64 / total as f64) * 100.0)
 }
 
+#[cfg(target_os = "linux")]
 fn read_mem_and_swap() -> Result<(MemInfo, MemInfo)> {
     let m = parse_meminfo()?;
     let need = |k: &str| -> Result<u64> {
