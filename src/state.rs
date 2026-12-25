@@ -64,8 +64,8 @@ impl Snapshot {
                     mountpoint: s.mount.mountpoint.clone(),
                     size: s.size,
                     used: s.used,
-                    inodes_used: s.inodes_used,
-                    inodes: s.inodes,
+                    inodes_used: s.inodes_used.unwrap_or(0),
+                    inodes: s.inodes.unwrap_or(0),
                 })
                 .collect(),
             load1: m.load1,
@@ -185,8 +185,67 @@ pub fn quarantine_dir() -> Result<PathBuf> {
 /// Restore a quarantined item by its quarantine name. Refuses when
 /// the original location exists again (never overwrite), or when
 /// the name is not a plain file name.
+/// The shape `apply` gives a quarantined item: a unix timestamp, `-`,
+/// then the original `.tmp*` name. Anything else was not put there
+/// by us; restore must not treat it as one of ours.
+fn valid_quarantine_name(name: &str) -> bool {
+    let Some((ts, rest)) = name.split_once('-') else {
+        return false;
+    };
+    !ts.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && ts.parse::<i64>().is_ok()
+        && rest.starts_with(".tmp")
+}
+
+/// Rename without overwriting: on Linux, `renameat2` with
+/// `RENAME_NOREPLACE`; elsewhere, check for an existing destination
+/// first and rename, treating a destination that appeared in between
+/// as an error.
+#[cfg(target_os = "linux")]
+fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    // Raw syscall: musl's libc does not export renameat2, but the
+    // kernel syscall exists on every Linux the binary targets.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dest_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    fs::rename(src, dest)
+}
+
 pub fn restore(name: &str) -> Result<PathBuf> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+        || !valid_quarantine_name(name)
+    {
         bail!("bad quarantine name");
     }
     let dir = quarantine_dir()?;
@@ -198,11 +257,23 @@ pub fn restore(name: &str) -> Result<PathBuf> {
     let Some(original) = name.split_once('-').map(|(_, rest)| rest) else {
         bail!("quarantined item has no original name");
     };
+    if original.is_empty() || original.contains('/') || original.contains('\\') {
+        bail!("quarantined item has no plain original name");
+    }
     let dest = Path::new("/tmp").join(original);
-    if dest.exists() {
+    if dest.parent() != Some(Path::new("/tmp")) {
+        bail!("bad quarantine name");
+    }
+    if fs::symlink_metadata(&dest).is_ok() {
         bail!("{} already exists again; not overwriting", dest.display());
     }
-    fs::rename(&src, &dest)?;
+    rename_no_replace(&src, &dest).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("{} already exists again; not overwriting", dest.display())
+        } else {
+            e.into()
+        }
+    })?;
     Ok(dest)
 }
 
@@ -219,10 +290,59 @@ pub fn load() -> Result<Vec<Snapshot>> {
         .collect();
     out.sort_by_key(|s| s.ts);
     // Rotation: keep 90 days, or the last 10 000, whichever is fewer.
+    // Persist the drop, or the same dead entries are re-read every run.
     let cutoff = now_unix() - 90 * 86_400;
+    let before = out.len();
     out.retain(|s| s.ts >= cutoff);
     out.drain(..out.len().saturating_sub(10_000));
+    if out.len() != before {
+        rewrite_history(&out)?;
+    }
     Ok(out)
+}
+
+/// Rewrite history with only the kept snapshots, with the same
+/// 0700 directory / 0600 file permissions `append` uses. The new
+/// file is written beside the old one and renamed over it, so a
+/// crash cannot leave a truncated history.
+fn rewrite_history(kept: &[Snapshot]) -> Result<()> {
+    let dir = state_dir();
+    let path = history_file();
+    #[cfg(unix)]
+    fs::create_dir_all(&dir)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let tmp = dir.join(format!(".history.jsonl.tmp.{}", std::process::id()));
+    let mut body = String::new();
+    for s in kept {
+        body.push_str(&serde_json::to_string(s)?);
+        body.push('\n');
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    {
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(body.as_bytes())?;
+        f.sync_data().ok();
+    }
+    fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// The snapshot to compare with for a change over the last `secs`: the one
@@ -258,15 +378,23 @@ pub fn record_if_due_with(stats: &[Stats], m: &MachineReading) -> Result<()> {
 /// recent snapshot is found without parsing the whole history. A
 /// malformed or half-written last line falls back to the one before.
 fn recent_snapshot() -> Result<Option<i64>> {
+    use std::io::{Read, Seek, SeekFrom};
     let p = history_file();
-    let data = match fs::read(&p) {
+    let mut f = match fs::File::open(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         r => r.with_context(|| format!("reading {}", p.display()))?,
     };
-    if data.is_empty() {
+    let len = f.metadata()?.len();
+    if len == 0 {
         return Ok(None);
     }
-    let tail = &data[data.len().saturating_sub(64 * 1024)..];
+    let start = len.saturating_sub(64 * 1024);
+    f.seek(SeekFrom::Start(start))
+        .with_context(|| format!("reading {}", p.display()))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)
+        .with_context(|| format!("reading {}", p.display()))?;
+    let tail = data.as_slice();
     for line in tail.rsplit(|b| *b == b'\n') {
         if line.is_empty() {
             continue;
@@ -317,7 +445,10 @@ pub struct Baselines {
 /// Old snapshots without machine readings contribute nothing.
 pub fn baselines(snaps: &[Snapshot], window_secs: i64) -> Baselines {
     let now = now_unix();
-    let window: Vec<&Snapshot> = snaps.iter().filter(|s| now - s.ts <= window_secs).collect();
+    let window: Vec<&Snapshot> = snaps
+        .iter()
+        .filter(|s| s.ts <= now && now - s.ts <= window_secs)
+        .collect();
     let collect = |get: &dyn Fn(&Snapshot) -> Option<f64>| -> Option<Baseline> {
         let vals: Vec<f64> = window.iter().filter_map(|s| get(s)).collect();
         baseline_of(&vals, window_secs)
@@ -496,8 +627,8 @@ pub fn growth(base: &Snapshot, now: &[Stats], ts: i64) -> Vec<Change> {
                 used_bytes: s.used,
                 used_delta_bytes: used,
                 inodes_delta: was
-                    .filter(|_| s.inodes > 0)
-                    .map(|m| delta(s.inodes_used, m.inodes_used)),
+                    .filter(|_| s.inodes.is_some_and(|n| n > 0))
+                    .and_then(|m| Some(delta(s.inodes_used?, m.inodes_used))),
                 bytes_per_day: per_day,
                 days_until_full: per_day
                     .filter(|d| *d > 0)
@@ -517,6 +648,11 @@ mod tests {
     use super::*;
     use crate::disk::Mount;
 
+    /// Serializes every test that sets NODEWATCH_TEST_STATE: the
+    /// variable is process-global, so a per-test lock would not stop
+    /// another test swapping the state dir underneath this one.
+    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn stats(mount: &str, used: u64, avail: u64) -> Stats {
         Stats {
             mount: Mount {
@@ -528,8 +664,8 @@ mod tests {
             size: used + avail,
             used,
             avail,
-            inodes: 0,
-            inodes_used: 0,
+            inodes: None,
+            inodes_used: None,
             alias_of: None,
         }
     }
@@ -625,5 +761,88 @@ mod tests {
         assert_eq!(pick(&[-3, 30]), Some(30), "from the future");
         assert_eq!(pick(&[-3]), None);
         assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn baselines_ignore_future_snapshots() {
+        let now = now_unix();
+        let mk = |ts: i64| Snapshot {
+            ts,
+            ..Snapshot::with_machine(
+                &[],
+                &MachineReading {
+                    load1: Some(1.0),
+                    ..Default::default()
+                },
+            )
+        };
+        // Three future samples must not form a baseline.
+        let future: Vec<_> = (1..=3).map(|i| mk(now + i * 3600)).collect();
+        assert!(baselines(&future, 7 * 86_400).load1.is_none());
+        // Future samples mixed with in-window ones must not count.
+        let mixed: Vec<_> = (1..=3)
+            .map(|i| mk(now - i * 3600))
+            .chain((1..=2).map(|i| mk(now + i * 3600)))
+            .collect();
+        let b = baselines(&mixed, 7 * 86_400).load1.unwrap();
+        assert_eq!(b.samples, 3);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restore_never_overwrites_existing_destination() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let state = std::env::temp_dir().join(format!("nw-test-restore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(state.join("quarantine")).unwrap();
+        std::env::set_var("NODEWATCH_TEST_STATE", &state);
+        let name = format!("{}-.tmpvictim", now_unix());
+        let src = state.join("quarantine").join(&name);
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("x"), b"quarantined").unwrap();
+        let dest = PathBuf::from("/tmp").join(".tmpvictim");
+        let _ = fs::remove_dir_all(&dest);
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("x"), b"existing").unwrap();
+        assert!(restore(&name).is_err());
+        assert_eq!(fs::read(dest.join("x")).unwrap(), b"existing");
+        assert!(src.join("x").exists(), "quarantined item must stay put");
+        let _ = fs::remove_dir_all(&dest);
+        std::env::remove_var("NODEWATCH_TEST_STATE");
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn load_persists_rotation() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let state = std::env::temp_dir().join(format!("nw-test-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        std::env::set_var("NODEWATCH_TEST_STATE", &state);
+        let now = now_unix();
+        append_snapshot(&at(now - 200 * 86_400, &[stats("/x", 10, 90)])).unwrap();
+        append_snapshot(&at(now - 3600, &[stats("/x", 20, 80)])).unwrap();
+        let kept = load().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ts, now - 3600);
+        // The dropped entry is gone from the file itself.
+        let raw = fs::read_to_string(history_file()).unwrap();
+        assert_eq!(raw.lines().count(), 1);
+        assert!(raw.contains(&format!("\"ts\":{}", now - 3600)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(history_file()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::env::remove_var("NODEWATCH_TEST_STATE");
+        let _ = fs::remove_dir_all(&state);
     }
 }

@@ -30,10 +30,29 @@ jobs:
           cache-targets: true
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # A test that shells out to the binary (system_loads, existing_json)
-      # needs the release build first, exactly as before.
-      - run: cargo test --release --locked
-      - run: cargo build --release --locked
+      - run: cargo test --locked
+
+  # The sysinfo backend (macOS/Windows) is never exercised by the Linux
+  # test job, so run the suite on the real platforms too.
+  platform-test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: platform-${{ matrix.os }}
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
 
   cross-check:
     runs-on: ubuntu-latest
@@ -57,3 +76,4 @@ jobs:
         with:
           key: cross-${{ matrix.target }}
       - run: cargo check --locked --target ${{ matrix.target }}
+      - run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings

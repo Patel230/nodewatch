@@ -15,7 +15,7 @@ impl SystemInfo {
     /// Percent of memory used, by `total - available` (the df-style view).
     pub fn mem_used_pct(&self) -> f64 {
         if self.mem.total > 0 {
-            100.0 * (self.mem.total - self.mem.available) as f64 / self.mem.total as f64
+            100.0 * self.mem.total.saturating_sub(self.mem.available) as f64 / self.mem.total as f64
         } else {
             0.0
         }
@@ -41,10 +41,10 @@ pub struct CpuInfo {
     pub model: String,
     pub cores: usize,
     pub threads: usize,
-    pub max_mhz: f64,
+    pub max_mhz: Option<f64>,
     pub flags: Vec<String>,
     pub usage_pct: f64, // since boot (idle share)
-    pub freq_mhz: Vec<f64>,
+    pub freq_mhz: Vec<Option<f64>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,7 +172,9 @@ fn read_cpu() -> Result<CpuInfo> {
             .and_then(|v| v.trim().parse::<f64>().ok())
             .map(|hz| hz / 1000.0)
         })
-        .fold(0.0_f64, f64::max);
+        .fold(None, |best: Option<f64>, v| {
+            Some(best.map_or(v, |b| b.max(v)))
+        });
     let flags: Vec<String> = info
         .lines()
         .find(|l| l.starts_with("flags"))
@@ -183,8 +185,8 @@ fn read_cpu() -> Result<CpuInfo> {
         .unwrap_or_default();
     // usage since boot: idle / total
     let usage = read_cpu_usage();
-    let freq_mhz: Vec<f64> = (0..threads)
-        .filter_map(|i| {
+    let freq_mhz: Vec<Option<f64>> = (0..threads)
+        .map(|i| {
             fs::read_to_string(format!(
                 "/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq"
             ))
@@ -199,45 +201,40 @@ fn read_cpu() -> Result<CpuInfo> {
         threads,
         max_mhz,
         flags,
-        usage_pct: usage,
+        usage_pct: usage.unwrap_or(0.0),
         freq_mhz,
     })
 }
 
 #[cfg(target_os = "linux")]
-fn read_cpu_usage() -> f64 {
-    // First line only: guest time is already inside user time.
-    let Some(line) = fs::read_to_string("/proc/stat")
+fn read_cpu_usage() -> Option<f64> {
+    let line = fs::read_to_string("/proc/stat")
         .ok()
-        .and_then(|s| s.lines().next().map(str::to_owned))
-    else {
-        return 0.0;
-    };
+        .and_then(|s| s.lines().next().map(str::to_owned))?;
+    cpu_usage_from_line(&line)
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_usage_from_line(line: &str) -> Option<f64> {
     let mut vals = [0u64; 8];
     let mut n = 0;
     for v in line.split_whitespace().skip(1).take(8) {
         if n == 8 {
             break;
         }
-        match v.parse() {
-            Ok(x) => {
-                vals[n] = x;
-                n += 1;
-            }
-            Err(_) => return 0.0,
-        }
+        vals[n] = v.parse().ok()?;
+        n += 1;
     }
-    if n >= 4 {
-        let idle = vals[3] + vals[4];
-        let total: u64 = vals.iter().sum();
-        if total > 0 {
-            return (1.0 - idle as f64 / total as f64) * 100.0;
-        }
+    if n < 4 {
+        return None;
     }
-    0.0
+    let total: u64 = vals.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    Some((1.0 - (vals[3] + vals[4]) as f64 / total as f64) * 100.0)
 }
 
-#[cfg(target_os = "linux")]
 fn read_mem_and_swap() -> Result<(MemInfo, MemInfo)> {
     let m = parse_meminfo()?;
     let need = |k: &str| -> Result<u64> {
@@ -422,7 +419,7 @@ pub fn sensor_label(sensor: &str) -> String {
         "x86_pkg_temp" | "cpu-thermal" | "cpu_thermal" => "CPU".into(),
         "acpitz" => "mainboard".into(),
         k if k.starts_with("iwlwifi") => "Wi-Fi".into(),
-        k if k.starts_with("nvme") => "drive".into(),
+        k if k.starts_with("nvme") => "nvme".into(),
         k => k.to_string(),
     }
 }
@@ -689,6 +686,7 @@ pub struct IoStat {
 /// Since-boot totals per whole disk, busiest first. Empty off Linux.
 pub fn disk_io() -> Vec<IoStat> {
     let mut out: Vec<IoStat> = crate::io::counters()
+        .unwrap_or_default()
         .into_iter()
         .map(|(device, c)| IoStat {
             device,
@@ -713,7 +711,10 @@ impl SystemInfo {
         let swap_total = sys.total_swap();
         let swap_used = sys.used_swap();
         Ok(Self {
-            hostname: std::env::var("HOSTNAME").unwrap_or_default(),
+            hostname: sysinfo::System::host_name()
+                .filter(|h| !h.is_empty())
+                .or_else(|| std::env::var("HOSTNAME").ok())
+                .unwrap_or_default(),
             os: format!(
                 "{} {}",
                 sysinfo::System::name().unwrap_or_default(),
@@ -733,10 +734,23 @@ impl SystemInfo {
                     .unwrap_or_else(|| "unknown".into()),
                 cores: sys.cpus().len().max(1),
                 threads: sys.cpus().len(),
-                max_mhz: 0.0,
+                max_mhz: None,
                 flags: Vec::new(),
-                usage_pct: sys.global_cpu_usage() as f64,
-                freq_mhz: Vec::new(),
+                usage_pct: {
+                    sys.refresh_cpu_frequency();
+                    sys.refresh_cpu_usage();
+                    std::thread::sleep(Duration::from_millis(100));
+                    sys.refresh_cpu_usage();
+                    sys.global_cpu_usage() as f64
+                },
+                freq_mhz: sys
+                    .cpus()
+                    .iter()
+                    .map(|c| {
+                        let f = c.frequency();
+                        (f > 0).then(|| f as f64 / 1000.0)
+                    })
+                    .collect(),
             },
             mem: MemInfo {
                 total,
@@ -932,6 +946,59 @@ mod tests {
         assert!(s.sample(5).is_none(), "window too short");
         s.prev.as_mut().unwrap().started = now - MIN_CPU_WINDOW;
         assert!(s.sample(5).is_some());
+    }
+    #[test]
+    fn sensor_label_nvme() {
+        assert_eq!(sensor_label("nvme-pci-0200 (nvme)"), "nvme");
+        assert!(sensor_label("nvme-pci-0200 (nvme)").starts_with("nvme"));
+    }
+    #[test]
+    fn mem_used_pct_available_over_total_no_panic() {
+        let mut s = SystemInfo {
+            hostname: String::new(),
+            os: String::new(),
+            kernel: String::new(),
+            uptime_secs: 0,
+            load: [0.0; 3],
+            cpu: CpuInfo {
+                model: String::new(),
+                cores: 0,
+                threads: 0,
+                max_mhz: None,
+                flags: vec![],
+                usage_pct: 0.0,
+                freq_mhz: vec![],
+            },
+            mem: MemInfo {
+                total: 100,
+                used: 0,
+                free: 0,
+                available: 200,
+                cached: 0,
+                buffers: 0,
+            },
+            swap: MemInfo {
+                total: 0,
+                used: 0,
+                free: 0,
+                available: 0,
+                cached: 0,
+                buffers: 0,
+            },
+            devices: vec![],
+            temps: vec![],
+        };
+        assert_eq!(s.mem_used_pct(), 0.0);
+        s.mem.available = 25;
+        assert_eq!(s.mem_used_pct(), 75.0);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_usage_none_on_bad_input() {
+        assert_eq!(cpu_usage_from_line("cpu 1 2 x"), None);
+        assert_eq!(cpu_usage_from_line("cpu 1 2 3"), None);
+        assert_eq!(cpu_usage_from_line("cpu 0 0 0 0 0 0 0 0"), None);
+        assert_eq!(cpu_usage_from_line("cpu 100 0 0 100 0 0 0 0"), Some(50.0));
     }
     #[test]
     fn fmt_uptime_cases() {

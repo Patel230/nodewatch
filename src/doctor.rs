@@ -173,11 +173,26 @@ pub fn quote(s: &str) -> String {
 /// Optional extra context for `check_with_live`: stored baselines,
 /// a live sampling window, and 1-second I/O rates. All are
 /// independent; each is skipped when absent.
-#[derive(Default)]
 pub struct Extra<'a> {
     pub baselines: Option<&'a crate::state::Baselines>,
     pub live: Option<&'a [crate::live::Sample]>,
     pub io: &'a [crate::io::Rate],
+    /// False when /proc/diskstats could not be read: report Unknown
+    /// instead of silence.
+    pub io_ok: bool,
+}
+
+impl Default for Extra<'_> {
+    fn default() -> Self {
+        // Tests and callers without an io sample treat io as
+        // available-but-empty; gather() passes the real flag.
+        Self {
+            baselines: None,
+            live: None,
+            io: &[],
+            io_ok: true,
+        }
+    }
 }
 
 /// (median + 2×MAD) when `baselines` is given; without baselines
@@ -224,7 +239,14 @@ pub fn check_with_live(
     }
     check_smart(t, smart, &mut out);
     check_net(net, &mut out);
-    check_io(extra.io, &mut out);
+    if extra.io_ok {
+        check_io(extra.io, &mut out);
+    } else {
+        out.push(
+            Check::new("io", "drive activity", Severity::Unknown)
+                .detail("not checked: /proc/diskstats could not be read"),
+        );
+    }
     if let Some(b) = extra.baselines {
         check_baselines(b, sys, net, &mut out);
     }
@@ -249,29 +271,34 @@ fn check_live(
     let mems: Vec<f64> = samples.iter().map(|s| s.mem_used_pct).collect();
     let temps: Vec<f64> = samples.iter().filter_map(|s| s.temp_max_c).collect();
     for (label, vals, now) in [
-        ("load", &loads, sys.load[0]),
-        ("cpu", &cpus, sys.cpu.usage_pct),
-        ("memory", &mems, sys.mem_used_pct()),
+        ("load", &loads, Some(sys.load[0])),
+        ("cpu", &cpus, Some(sys.cpu.usage_pct)),
+        ("memory", &mems, Some(sys.mem_used_pct())),
         (
             "temperature",
             &temps,
-            sys.temps.iter().map(|(_, c)| *c).fold(0.0f64, f64::max),
+            sys.temps
+                .iter()
+                .map(|(_, c)| *c)
+                .fold(None::<f64>, |acc, c| Some(acc.map_or(c, |m: f64| m.max(c)))),
         ),
     ] {
         if let Some(b) = crate::live::live_baseline(vals) {
-            if crate::live::is_live_anomalous(&b, now) {
-                out.push(
-                    Check::new(
-                        format!("live:{label}"),
-                        format!("{label} vs live window"),
-                        Severity::Warn,
-                    )
-                    .detail(format!(
-                        "{label} is {now:.1}, live median {:.1} ({} samples, MAD {:.1})",
-                        b.median, b.samples, b.mad
-                    ))
-                    .next("nodewatch sys", "shows what is running now"),
-                );
+            if let Some(now) = now {
+                if crate::live::is_live_anomalous(&b, now) {
+                    out.push(
+                        Check::new(
+                            format!("live:{label}"),
+                            format!("{label} vs live window"),
+                            Severity::Warn,
+                        )
+                        .detail(format!(
+                            "{label} is {now:.1}, live median {:.1} ({} samples, MAD {:.1})",
+                            b.median, b.samples, b.mad
+                        ))
+                        .next("nodewatch sys", "shows what is running now"),
+                    );
+                }
             }
         }
     }
@@ -391,6 +418,15 @@ fn check_io(rates: &[crate::io::Rate], out: &mut Vec<Check>) {
 /// noise: a unit in `failed` state or a container that is not `Up` has
 /// something to say. Missing sources (no systemctl/docker) are Unknown.
 fn check_net(net: &NetReport, out: &mut Vec<Check>) {
+    if !net.sources_failed.is_empty() {
+        out.push(
+            Check::new("net", "network and services", Severity::Unknown).detail(format!(
+                "not checked: {} could not be read",
+                net.sources_failed.join(", ")
+            )),
+        );
+        return;
+    }
     if net.unavailable {
         out.push(
             Check::new("net", "network and services", Severity::Unknown)
@@ -659,10 +695,12 @@ pub fn count(checks: &[Check], s: Severity) -> usize {
 }
 
 /// The worst verdict: "crit", "warn", "unknown" (nothing measured) or "ok".
+/// Any unmeasured check keeps the verdict from reading as healthy.
 pub fn overall(checks: &[Check]) -> &'static str {
     match exit_code(checks) {
         2 => "crit",
         1 => "warn",
+        _ if count(checks, Severity::Unknown) > 0 => "unknown",
         _ if count(checks, Severity::Ok) == 0 => "unknown",
         _ => "ok",
     }
@@ -694,8 +732,8 @@ mod tests {
             size: 100,
             used,
             avail: 100 - used,
-            inodes: 0,
-            inodes_used: 0,
+            inodes: None,
+            inodes_used: None,
             alias_of: alias_of.map(String::from),
         }
     }
@@ -735,6 +773,7 @@ mod tests {
             failed_units: vec![],
             containers: vec![],
             unavailable: true,
+            sources_failed: vec![],
         };
         let checks = check_with_live(
             &t,
@@ -789,6 +828,7 @@ mod tests {
                 failed_units: vec![],
                 containers: vec![],
                 unavailable: true,
+                sources_failed: vec![],
             },
             &Extra::default(),
         );
@@ -822,7 +862,7 @@ mod tests {
                 model: String::new(),
                 cores: 0,
                 threads: 0,
-                max_mhz: 0.0,
+                max_mhz: None,
                 flags: vec![],
                 usage_pct: 0.0,
                 freq_mhz: vec![],
@@ -918,6 +958,7 @@ mod tests {
             failed_units: vec![],
             containers: vec![],
             unavailable: false,
+            sources_failed: vec![],
         };
         let empty_sys = Ok(system::SystemInfo {
             hostname: String::new(),
@@ -929,7 +970,7 @@ mod tests {
                 model: String::new(),
                 cores: 0,
                 threads: 0,
-                max_mhz: 0.0,
+                max_mhz: None,
                 flags: vec![],
                 usage_pct: 0.0,
                 freq_mhz: vec![],
@@ -984,7 +1025,8 @@ mod tests {
                 listeners: vec![],
                 failed_units: vec![],
                 containers: vec![],
-                unavailable: true
+                unavailable: true,
+                sources_failed: vec![],
             },
             &Extra::default(),
         )

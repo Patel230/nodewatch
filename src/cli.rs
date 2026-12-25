@@ -2,7 +2,15 @@
 
 use crate::scan::By;
 use crate::system::ProcSort;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// Level for `watch --fail-on`: `crit` fails on critical samples,
+/// `warn` also fails on warnings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FailLevel {
+    Warn,
+    Crit,
+}
 
 const EXAMPLES: &str = "\
 Examples:
@@ -121,7 +129,7 @@ Deletions are logged in ~/.local/state/nodewatch/prune.jsonl.")]
         #[arg(long, requires = "apply")]
         quarantine: bool,
         /// List quarantined items and exit.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "apply")]
         list: bool,
     },
     /// Restore a quarantined item by its quarantine name.
@@ -176,22 +184,26 @@ for. `nodewatch status` saves one each time; for a steady record, use cron:
     Smart,
     /// Listening sockets, failed systemd units and containers.
     Net,
-    /// Stream one JSON object per interval until interrupted.
+    /// Live full-screen dashboard on a terminal; a stream on pipes.
     #[command(after_help = "\
-Prints one JSON object per interval on stdout, for agents and log pipelines.
-With --json it is one object per line; without --json it prints a short
-text line per interval. Ctrl-C stops it.")]
+On a terminal (no --json, --count or --fail-on) this opens a full-screen
+dashboard: Overview, Drives, Processes, Health, Cleanup, Quarantine and
+Net tabs, refreshed every --interval seconds. Keys: 1-7 tabs, arrows move,
+Space marks cleanup items, d/a/Q/u/p act (each asks first), h help, q quit.
+
+Piped or scripted use keeps the old behaviour: one JSON object per interval
+with --json, one short text line without. Ctrl-C stops it.")]
     Watch {
         /// Seconds between samples.
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         interval: u64,
         /// Stop after this many samples; 0 means run until interrupted.
         #[arg(long, default_value_t = 0)]
         count: usize,
         /// Exit 2 if any sample is critical, 1 if any is a warning
         /// (same codes as `doctor`). Without this, watch always exits 0.
-        #[arg(long, value_name = "LEVEL")]
-        fail_on: Option<String>,
+        #[arg(long, value_enum, value_name = "LEVEL")]
+        fail_on: Option<FailLevel>,
     },
     /// MCP server on stdin/stdout, for AI agents. Read-only by default.
     #[command(after_help = "\

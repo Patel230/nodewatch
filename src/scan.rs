@@ -250,7 +250,13 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
                 })
             })
             .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(found) => found,
+                Err(_) => join_error_found(),
+            })
+            .collect()
     });
     for w in workers {
         found.bytes += w.bytes;
@@ -306,6 +312,17 @@ pub fn run(root: &str, opts: &Options, cancel: &AtomicBool, progress: &Progress)
 }
 
 /// Total one top-level folder into `out`, listing folders down to `depth`.
+/// A worker thread that panicked: its partial results are lost, so mark
+/// the scan stopped and count one unreadable entry instead of dropping it.
+fn join_error_found() -> Found {
+    let mut found = Found {
+        stopped: true,
+        ..Default::default()
+    };
+    found.missed(None);
+    found
+}
+
 fn walk(top: &Path, shared: &Shared, out: &mut Found) {
     let max_depth = shared.opts.depth.max(1);
     let base = out.dirs.len();
@@ -527,6 +544,12 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn join_error_synthesizes_stopped_unreadable() {
+        let f = join_error_found();
+        assert!(f.stopped);
+        assert_eq!(f.unreadable.count, 1);
+    }
     #[test]
     fn totals_folders_and_finds_files() {
         let t = Tree::new("scan-totals");

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Version of the JSON objects that carry it. Adding fields does not change
 /// it; removing or redefining one does.
-const SCHEMA: u32 = 1;
+pub(crate) const SCHEMA: u32 = 1;
 
 pub struct Output {
     pub text: String,
@@ -109,7 +109,10 @@ pub fn run(cmd: &Cmd, ctx: &Ctx) -> Outcome {
                 with(&r, json!({ "schema_version": SCHEMA })),
             ))
         }
-        Cmd::Guide => Ok(Output::new(GUIDE.into(), json!({ "guide": GUIDE }))),
+        Cmd::Guide => Ok(Output::new(
+            GUIDE.into(),
+            json!({ "schema_version": SCHEMA, "guide": GUIDE }),
+        )),
         Cmd::Watch { .. } | Cmd::Mcp { .. } | Cmd::Completions { .. } | Cmd::Restore { .. } => {
             Err(Failure::usage("this command only works from a shell"))
         }
@@ -149,21 +152,43 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn report(ctx: &Ctx) -> Outcome {
+/// One measurement pass shared by `report` and `doctor`: readings,
+/// baselines, live samples, io rates and checks. `warning` carries
+/// history-read failures instead of silently defaulting.
+struct Gathered {
+    disks: Result<disk::Readings, String>,
+    sys: Result<SystemInfo, String>,
+    now: system::Activity,
+    checks: Vec<Check>,
+    net: crate::net::NetReport,
+    io_ok: bool,
+    warning: Option<String>,
+}
+
+fn gather(ctx: &Ctx) -> Gathered {
     let disks = disk::readings().map_err(|e| format!("{e:#}"));
     let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
     let now = system::activity(5, system::ProcSort::Cpu);
-    let history = crate::state::load().unwrap_or_default();
+    let (history, warning) = match crate::state::load() {
+        Ok(h) => (h, None),
+        Err(e) => (
+            Vec::new(),
+            Some(format!("history could not be read: {e:#}")),
+        ),
+    };
     let baselines = crate::state::baselines(&history, 7 * 86_400);
     let net = crate::net::report();
-    // No history needed: when stored baselines are too thin, take
-    // three live samples seconds apart and baseline against those.
-    let live = if baselines.load1.is_none() && baselines.cpu_pct.is_none() {
+    // No history needed: take live samples when either baseline is
+    // missing, so a half-populated history still benefits.
+    let live = if baselines.load1.is_none() || baselines.cpu_pct.is_none() {
         crate::live::collect(3, std::time::Duration::from_secs(1), ctx.cancel)
     } else {
         Vec::new()
     };
-    let io = crate::io::sample_rates(Duration::from_secs(1), ctx.cancel);
+    let (io, io_ok) = match crate::io::sample_rates(Duration::from_secs(1), ctx.cancel) {
+        Ok(r) => (r, true),
+        Err(_) => (Vec::new(), false),
+    };
     let checks = doctor::check_with_live(
         &doctor::Thresholds::default(),
         &disks,
@@ -174,9 +199,27 @@ fn report(ctx: &Ctx) -> Outcome {
             baselines: Some(&baselines),
             live: if live.is_empty() { None } else { Some(&live) },
             io: &io,
+            io_ok,
         },
     );
-    let disks = disks.unwrap_or_default().mounts;
+    Gathered {
+        disks,
+        sys,
+        now,
+        checks,
+        net,
+        io_ok,
+        warning,
+    }
+}
+
+fn report(ctx: &Ctx) -> Outcome {
+    let g = gather(ctx);
+    let disks = &g.disks;
+    let sys = &g.sys;
+    let now = &g.now;
+    let net = &g.net;
+    let checks = &g.checks;
     let by = |want: &dyn Fn(&Check) -> bool| -> Vec<&Check> {
         checks.iter().filter(|c| want(c)).collect()
     };
@@ -189,7 +232,7 @@ fn report(ctx: &Ctx) -> Outcome {
         let up = system::fmt_uptime(s.uptime_secs);
         let _ = writeln!(text, "{}   up {up}", p.bold(&clean(&s.hostname)));
     }
-    let _ = writeln!(text, "{}", summary_line(&checks, p));
+    let _ = writeln!(text, "{}", summary_line(checks, p));
     for c in &problems {
         let _ = writeln!(text, "  {}", check_line(c, p));
     }
@@ -221,10 +264,11 @@ fn report(ctx: &Ctx) -> Outcome {
     let json = json!({
                 "schema_version": SCHEMA,
                 "time": when::rfc3339(ts),
-                "overall": doctor::overall(&checks),
+                "overall": doctor::overall(checks),
                 "problems": problems,
                 "not_checked": unknown,
-                "checks_ok": doctor::count(&checks, Severity::Ok),
+                "checks_ok": doctor::count(checks, Severity::Ok),
+                "io_ok": g.io_ok,
                 "host": sys.as_ref().ok().map(|s| json!({
                     "hostname": s.hostname,
                     "os": s.os,
@@ -242,11 +286,11 @@ fn report(ctx: &Ctx) -> Outcome {
                     "swap_total_bytes": s.swap.total,
                     "swap_used_bytes": s.swap.used,
                 })),
-            "drives": disks
-                .iter()
-                .filter(|s| s.alias_of.is_none())
-                .map(|s| drive_json(s, &disks))
-                .collect::<Vec<_>>(),
+            "drives": match &g.disks {
+                Ok(r) => Some(r.mounts.iter().filter(|s| s.alias_of.is_none()).map(|s| drive_json(s, &r.mounts)).collect::<Vec<_>>()),
+                Err(_) => None,
+            },
+            "drives_error": g.disks.as_ref().err().map(|e| e.as_str()),
         "busiest_processes": procs_json(&now.procs, false),
         // Summary only: the full listener table lives in `nodewatch net`.
         "network": {
@@ -257,16 +301,18 @@ fn report(ctx: &Ctx) -> Outcome {
         },
     });
     let mut out = Output::new(text, json);
+    out.warning = g.warning;
     // Carry machine readings so baselines can be built over time.
     let machine = state::MachineReading {
-        load1: sys.as_ref().ok().map(|s| s.load[0]),
+        load1: sys
+            .as_ref()
+            .ok()
+            .and_then(|s| cfg!(unix).then_some(s.load[0])),
         cpu_pct: now.cpu_pct,
-        mem_used_pct: sys.as_ref().ok().map(|s| {
-            if s.mem.total > 0 {
-                100.0 * (s.mem.total - s.mem.available) as f64 / s.mem.total as f64
-            } else {
-                0.0
-            }
+        mem_used_pct: sys.as_ref().ok().and_then(|s| {
+            (s.mem.total > 0).then(|| {
+                100.0 * s.mem.total.saturating_sub(s.mem.available) as f64 / s.mem.total as f64
+            })
         }),
         temps: sys
             .as_ref()
@@ -276,7 +322,15 @@ fn report(ctx: &Ctx) -> Outcome {
         top_procs: now.procs.iter().take(5).map(|p| p.name.clone()).collect(),
         listeners: Some(net.listeners.len()),
     };
-    out.warning = not_saved(state::record_if_due_with(&disks, &machine));
+    if let Ok(r) = disks {
+        out.warning = match (
+            out.warning.take(),
+            not_saved(state::record_if_due_with(&r.mounts, &machine)),
+        ) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        };
+    }
     Ok(out)
 }
 
@@ -323,31 +377,8 @@ fn check_line(c: &Check, p: Paint) -> String {
 }
 
 fn doctor_cmd(all: bool, ctx: &Ctx) -> Outcome {
-    let disks = disk::readings().map_err(|e| format!("{e:#}"));
-    let sys = SystemInfo::load_all().map_err(|e| format!("{e:#}"));
-    let history = crate::state::load().unwrap_or_default();
-    let baselines = crate::state::baselines(&history, 7 * 86_400);
-    let net = crate::net::report();
-    // No history needed: when stored baselines are too thin, take
-    // three live samples seconds apart and baseline against those.
-    let live = if baselines.load1.is_none() && baselines.cpu_pct.is_none() {
-        crate::live::collect(3, std::time::Duration::from_secs(1), ctx.cancel)
-    } else {
-        Vec::new()
-    };
-    let io = crate::io::sample_rates(Duration::from_secs(1), ctx.cancel);
-    let checks = doctor::check_with_live(
-        &doctor::Thresholds::default(),
-        &disks,
-        &sys,
-        &smart::all(),
-        &net,
-        &doctor::Extra {
-            baselines: Some(&baselines),
-            live: if live.is_empty() { None } else { Some(&live) },
-            io: &io,
-        },
-    );
+    let g = gather(ctx);
+    let checks = g.checks;
     let p = ctx.paint;
     let mut text = summary_line(&checks, p) + "\n";
     for c in checks.iter().filter(|c| c.severity != Severity::Ok) {
@@ -377,6 +408,7 @@ fn doctor_cmd(all: bool, ctx: &Ctx) -> Outcome {
     }
     Ok(Output {
         exit: doctor::exit_code(&checks),
+        warning: g.warning,
         ..Output::new(text, to_json(&checks))
     })
 }
@@ -416,19 +448,29 @@ fn status(no_record: bool, ctx: &Ctx) -> Outcome {
     if !no_record {
         // Carry machine readings so baselines accumulate from `status`
         // runs too, not only from `report`.
-        let machine = SystemInfo::load_all()
-            .map(|s| state::MachineReading {
-                load1: Some(s.load[0]),
+        let machine = match SystemInfo::load_all() {
+            Ok(s) => state::MachineReading {
+                load1: cfg!(unix).then_some(s.load[0]),
                 cpu_pct: None,
                 mem_used_pct: Some(s.mem_used_pct()),
                 temps: s.temps,
                 top_procs: Vec::new(),
                 ..Default::default()
-            })
-            .unwrap_or_default();
-        out.warning = not_saved(state::append_snapshot(&state::Snapshot::with_machine(
-            &stats, &machine,
-        )));
+            },
+            Err(e) => {
+                out.warning = Some(format!("machine readings not recorded: {e:#}"));
+                state::MachineReading::default()
+            }
+        };
+        out.warning = match (
+            out.warning.take(),
+            not_saved(state::append_snapshot(&state::Snapshot::with_machine(
+                &stats, &machine,
+            ))),
+        ) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        };
     }
     if !failed.is_empty() {
         // The JSON is an array of drives that were read, so this goes beside it.
@@ -477,11 +519,18 @@ fn scan_cmd(path: Option<&str>, opts: scan::Options, ctx: &Ctx) -> Outcome {
         let r = match scan::run(root, &opts, ctx.cancel, ctx.progress) {
             Ok(r) => r,
             Err(e) => {
-                let f = Failure::from(e);
-                let f = match f.code {
-                    "failed" => Failure::usage(f.message),
-                    "not_found" => f.hint("`nodewatch status` lists the drives"),
-                    _ => f,
+                // Only "is not a folder" is a usage error; other
+                // failures keep their real exit code.
+                let msg = format!("{e:#}");
+                let f = if msg.contains("is not a folder") {
+                    Failure::usage(msg)
+                } else {
+                    Failure::from(e)
+                };
+                let f = if f.code == "not_found" {
+                    f.hint("`nodewatch status` lists the drives")
+                } else {
+                    f
                 };
                 failed.push((root.clone(), f));
                 continue;
@@ -836,6 +885,9 @@ pub fn prune_applied(a: &Applied) -> Output {
 // ---- history ---------------------------------------------------------------
 
 fn history(since: &str, last: Option<usize>) -> Outcome {
+    if last == Some(0) {
+        return Err(Failure::usage("--last needs at least 1"));
+    }
     let snaps = state::load()?;
     if let Some(n) = last {
         let shown = &snaps[snaps.len().saturating_sub(n)..];
@@ -1040,11 +1092,15 @@ fn sys_text(s: &SystemInfo, cpu_now: Option<f64>, ios: &[system::IoStat]) -> Str
     if let Some(c) = cpu_now {
         let _ = writeln!(t, "        {c:.0}% busy now");
     }
-    let _ = writeln!(
-        t,
-        "Load    {:.1}  {:.1}  {:.1}   (1, 5 and 15 minutes; {} is fully busy)",
-        s.load[0], s.load[1], s.load[2], s.cpu.threads
-    );
+    if cfg!(unix) {
+        let _ = writeln!(
+            t,
+            "Load    {:.1}  {:.1}  {:.1}   (1, 5 and 15 minutes; {} is fully busy)",
+            s.load[0], s.load[1], s.load[2], s.cpu.threads
+        );
+    } else {
+        let _ = writeln!(t, "Load    not measured on this system");
+    }
     let _ = writeln!(
         t,
         "Memory  {} available of {}   ({} file cache)",
@@ -1123,7 +1179,7 @@ fn sys(procs: usize, by: system::ProcSort) -> Outcome {
     );
     // `usage_pct` is the average since start-up; this is the present.
     json["cpu"]["usage_now_pct"] = json!(now.cpu_pct.map(round1));
-    if info.cpu.max_mhz == 0.0 {
+    if info.cpu.max_mhz.is_none() {
         json["cpu"]["max_mhz"] = Value::Null;
     }
     if cfg!(not(unix)) {
@@ -1135,7 +1191,7 @@ fn sys(procs: usize, by: system::ProcSort) -> Outcome {
 // ---- io --------------------------------------------------------------------
 
 fn io_cmd(ctx: &Ctx) -> Output {
-    let rates = io::sample_rates(Duration::from_secs(1), ctx.cancel);
+    let rates = io::sample_rates(Duration::from_secs(1), ctx.cancel).unwrap_or_default();
     let mut text = String::new();
     for r in &rates {
         let _ = writeln!(

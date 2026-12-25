@@ -199,8 +199,12 @@ pub fn run(
     for pid in pids() {
         let rate = before.get(&pid).and_then(|(at, was, start)| {
             // A reused pid, or a window too short to measure, gives no
-            // trustworthy rate.
-            if *start != start_tick(pid) || at.elapsed() < Duration::from_millis(50) {
+            // trustworthy rate. A missing start tick at either end
+            // cannot prove the pid is the same process.
+            if start.is_none()
+                || *start != start_tick(pid)
+                || at.elapsed() < Duration::from_millis(50)
+            {
                 return None;
             }
             let now = written(pid)?;

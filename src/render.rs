@@ -79,6 +79,9 @@ fn bar_for(pct: f64, width: usize) -> String {
 
 /// Keep the end of a long path, which tells more than its start.
 pub fn shorten(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     let n = s.chars().count();
     if n <= max {
         return s.to_string();
@@ -89,6 +92,9 @@ pub fn shorten(s: &str, max: usize) -> String {
 
 /// Keep the start of a long line.
 pub fn truncate(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if s.chars().count() <= max {
         s.to_string()
     } else {

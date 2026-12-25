@@ -40,7 +40,7 @@ nodewatch completions fish > ~/.config/fish/completions/nodewatch.fish
 | `nodewatch sys` | CPU, memory, drives, temperatures, busiest processes |
 | `nodewatch io` | Read and write speed of each drive |
 | `nodewatch net` | Listening sockets, failed systemd units and containers |
-| `nodewatch watch` | Stream one report per interval (JSONL with `--json`, until Ctrl-C) |
+| `nodewatch watch` | Full-screen dashboard on a terminal (Overview, Drives, Processes, Health, Cleanup, Quarantine, Net); on pipes, one report per interval (JSONL with `--json`) |
 | `nodewatch smart` | Drive health from `smartctl` (most drives need `sudo`; wear is NVMe only) |
 | `nodewatch report` | The summary; with `--json`, one complete answer for agents |
 | `nodewatch mcp` | MCP server for AI agents |
@@ -69,10 +69,10 @@ not found):
 { "mcpServers": { "nodewatch": { "command": "nodewatch", "args": ["mcp"] } } }
 ```
 
-It changes nothing but its own history file. `nodewatch mcp --allow-prune` adds one tool that deletes items
-listed by `prune`, chosen by id; it accepts no paths. Deletion needs a
-`plan_cleanup` first and `confirm: true`. It speaks MCP 2026-07-28
-and the versions back to 2024-11-05.
+It changes nothing but its own history file. `nodewatch mcp --allow-prune` adds
+four tools that delete or move items listed by `prune`, chosen by id; they
+accept no paths. Deletion needs a `plan_cleanup` first and `confirm: true`.
+It speaks MCP 2026-07-28 and the versions back to 2024-11-05.
 
 **From a shell.** `nodewatch report --json` is the place to start.
 `nodewatch guide` prints the full instructions, which are also a skill in
@@ -141,7 +141,7 @@ Darwin (x86_64/arm64) and Windows (x86_64) binaries are built by GitHub
 Actions on a `v*` tag push and attached to the release with checksums.
 
 ```sh
-git tag v0.2.0 && git push --tags
+git tag v0.3.0 && git push --tags
 ```
 
 ## Tests

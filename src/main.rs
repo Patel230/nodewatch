@@ -15,6 +15,7 @@ mod smart;
 mod state;
 mod stop;
 mod system;
+mod tui;
 mod when;
 #[cfg(target_os = "linux")]
 mod writers;
@@ -130,9 +131,18 @@ fn text_only(text: String) -> Output {
 fn watch(
     interval: u64,
     count: usize,
-    fail_on: Option<FailLevel>,
+    fail_on: Option<crate::cli::FailLevel>,
     json: bool,
 ) -> Result<Output, Failure> {
+    // Interactive, unbounded, human watch on a terminal opens the
+    // full-screen UI. Pipes, --json, --count and --fail-on keep the
+    // streaming behaviour below.
+    if !json && count == 0 && fail_on.is_none() && tui::run(Duration::from_secs(interval.max(1))) {
+        let mut out = text_only(String::new());
+        out.raw = true;
+        out.exit = if stop::requested() { 130 } else { 0 };
+        return Ok(out);
+    }
     stop::on_interrupt();
     let interval = Duration::from_secs(interval.max(1));
     let mut done = 0usize;
@@ -154,7 +164,23 @@ fn watch(
                     let _ = writeln!(stdout, "{line}");
                     let _ = stdout.flush();
                 } else {
-                    emit(&out.text);
+                    // Text mode promises one short line per interval:
+                    // the overall verdict, not the full report.
+                    let overall = out
+                        .json
+                        .get("overall")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let problems = out
+                        .json
+                        .get("problems")
+                        .and_then(|v| v.as_array())
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    emit(&format!(
+                        "overall: {overall} ({problems} problem{})\n",
+                        if problems == 1 { "" } else { "s" }
+                    ));
                 }
                 // report embeds the doctor verdict in its JSON/text;
                 // re-derive the exit from the check list so --fail-on
@@ -191,19 +217,15 @@ fn watch(
     Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FailLevel {
-    Warn,
-    Crit,
-}
+// `FailLevel` now lives in cli.rs as a clap ValueEnum.
 
 /// Exit code for one sample under a --fail-on level: crit fails at
 /// either level; warn fails only under --fail-on warn.
-fn worst_exit(out: &Output, level: FailLevel) -> u8 {
+fn worst_exit(out: &Output, level: crate::cli::FailLevel) -> u8 {
     let overall = out.json.get("overall").and_then(|v| v.as_str());
     match (overall, level) {
         (Some("crit"), _) => 2,
-        (Some("warn"), FailLevel::Warn) => 1,
+        (Some("warn"), crate::cli::FailLevel::Warn) => 1,
         _ => 0,
     }
 }
@@ -237,28 +259,17 @@ fn run(cli: Cli) -> Result<Output, Failure> {
             interval,
             count,
             fail_on,
-        } => {
-            let fail_on = match fail_on.as_deref() {
-                None => None,
-                Some("warn") => Some(FailLevel::Warn),
-                Some("crit") => Some(FailLevel::Crit),
-                Some(other) => {
-                    return Err(Failure::usage(format!(
-                        "`{other}` is not a level; use `warn` or `crit`"
-                    )))
-                }
-            };
-            watch(interval, count, fail_on, cli.json)
-        }
+        } => watch(interval, count, fail_on, cli.json),
+        // List first: `--apply --list` must list, never delete.
+        Cmd::Prune { list: true, .. } => Ok(commands::quarantine_listing()),
         Cmd::Prune {
             apply: true,
             ids,
             all,
             yes,
             quarantine,
-            list: _,
+            ..
         } => prune(&ids, all, yes, quarantine, cli.json),
-        Cmd::Prune { list: true, .. } => Ok(commands::quarantine_listing()),
         Cmd::PurgeQuarantine {
             older_than,
             apply: true,
@@ -281,7 +292,16 @@ fn run(cli: Cli) -> Result<Output, Failure> {
             )
         }
         Cmd::Restore { name } => {
-            let dest = state::restore(&name).map_err(|e| Failure::failed(e.to_string()))?;
+            let dest = state::restore(&name).map_err(|e| {
+                let msg = format!("{e:#}");
+                if msg.contains("bad quarantine name") || msg.contains("no original name") {
+                    Failure::usage(msg)
+                } else if msg.contains("no quarantined item") {
+                    Failure::not_found(msg)
+                } else {
+                    Failure::failed(msg)
+                }
+            })?;
             let _ = state::append_prune(&serde_json::json!({
                 "time": when::rfc3339(state::now_unix()),
                 "caller": "cli",
@@ -290,17 +310,19 @@ fn run(cli: Cli) -> Result<Output, Failure> {
             }));
             Ok(Output {
                 text: format!("Restored to {}\n", dest.display()),
-                json: serde_json::json!({ "restored": dest.to_string_lossy() }),
+                json: serde_json::json!({
+                    "schema_version": commands::SCHEMA,
+                    "restored": dest.to_string_lossy(),
+                }),
                 exit: 0,
                 warning: None,
-                raw: true,
+                raw: false,
             })
         }
         cmd => {
             let scanning = matches!(cmd, Cmd::Scan { .. });
-            if scanning {
-                stop::on_interrupt();
-            }
+            // Install once for every long-running command, not only scans.
+            stop::on_interrupt();
             let progress = Progress::default();
             let ctx = Ctx {
                 paint: Paint::for_stdout(),
@@ -362,10 +384,15 @@ fn purge_quarantine(older_than: &str, yes: bool, json: bool) -> Result<Output, F
     if planned.is_empty() {
         return Ok(Output {
             text: "Nothing to purge.\n".into(),
-            json: serde_json::json!({ "planned": [], "total_bytes": 0 }),
+            json: serde_json::json!({
+                "schema_version": commands::SCHEMA,
+                "planned": [],
+                "total_bytes": 0,
+                "note": "nothing was deleted",
+            }),
             exit: 0,
             warning: None,
-            raw: true,
+            raw: false,
         });
     }
     let can_ask = std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && !json;
@@ -385,7 +412,17 @@ fn purge_quarantine(older_than: &str, yes: bool, json: bool) -> Result<Output, F
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
         if answer.trim() != "purge" {
-            return Ok(text_only("Nothing purged.\n".into()));
+            return Ok(Output {
+                text: "Nothing purged.\n".into(),
+                json: serde_json::json!({
+                    "schema_version": commands::SCHEMA,
+                    "purged": [],
+                    "note": "nothing was deleted",
+                }),
+                exit: 0,
+                warning: None,
+                raw: false,
+            });
         }
     }
     stop::on_interrupt();
@@ -446,7 +483,17 @@ fn prune(
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
         if answer.trim() != "yes" {
-            return Ok(text_only("Nothing deleted.\n".into()));
+            return Ok(Output {
+                text: "Nothing deleted.\n".into(),
+                json: serde_json::json!({
+                    "schema_version": commands::SCHEMA,
+                    "deleted": false,
+                    "note": "nothing was deleted",
+                }),
+                exit: 0,
+                warning: None,
+                raw: false,
+            });
         }
     }
     // From here on, Ctrl-C finishes the current item and leaves the rest.

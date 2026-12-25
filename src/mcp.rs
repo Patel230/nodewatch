@@ -116,16 +116,45 @@ pub fn serve<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W, all
     let mut line = Vec::new();
     loop {
         line.clear();
-        // Bound one message: an unbounded line lets a bad peer force
-        // unbounded allocation before any parse error.
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(n) if n > MAX_LINE => {
-                let _ = server.send(&reply(None, Err(rpc(PARSE_ERROR, "line too long"))));
+        // Read one line with fill_buf/consume, stopping as soon as
+        // MAX_LINE is exceeded, so a newline-free stream cannot
+        // force unbounded allocation.
+        let mut eof = false;
+        let mut too_long = false;
+        loop {
+            let buf = match input.fill_buf() {
+                Ok(b) => b,
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            };
+            if buf.is_empty() {
+                eof = true;
                 break;
             }
-            Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(_) => {}
+            let (take, is_line) = match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (buf.len(), false),
+            };
+            if !is_line && line.len() + take > MAX_LINE {
+                too_long = true;
+            }
+            line.extend_from_slice(&buf[..take]);
+            input.consume(take);
+            if is_line || too_long {
+                break;
+            }
+        }
+        if eof && line.is_empty() {
+            break;
+        }
+        if too_long {
+            let _ = server.send(&reply(None, Err(rpc(PARSE_ERROR, "line too long"))));
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
         }
         if !server.receive(&line) {
             break; // nobody is reading our answers
@@ -645,6 +674,12 @@ impl<W: Write + Send + 'static> Server<W> {
                 return Ok(crate::commands::prune_applied(&applied).json);
             }
             "restore_quarantine" => {
+                if !self.allow_prune {
+                    return Err(
+                        "This server is read-only and restored nothing. The user can run: nodewatch restore <name>"
+                            .into(),
+                    );
+                }
                 let name = args["name"].as_str().unwrap_or_default();
                 let dest = crate::state::restore(name).map_err(|e| format!("{e:#}"))?;
                 let _ = crate::state::append_prune(&serde_json::json!({
@@ -742,11 +777,16 @@ impl<W: Write + Send + 'static> Server<W> {
             );
         }
         {
-            let planned = self.planned.lock().unwrap();
+            let mut planned = self.planned.lock().unwrap();
             if let Some(id) = ids.iter().find(|id| !planned.contains(*id)) {
                 return Err(format!(
                     "Nothing deleted: {id} was not planned this session. Call plan_cleanup first."
                 ));
+            }
+            // Consume the plan: an id may be applied once. A fresh
+            // plan_cleanup is required for a second attempt.
+            for id in &ids {
+                planned.remove(id);
             }
         }
         // Anything can change between listing and deleting, so list again.
@@ -960,7 +1000,7 @@ fn tools(allow_prune: bool) -> Vec<Value> {
         read(
             "machine_report",
             "Machine report",
-            "Health of this machine in one answer; call this first. Gives an overall verdict (ok, warn, crit), problems with the most urgent first, what could not be checked, every drive's free space, memory, CPU use and the busiest processes. Takes about a second.",
+            "Health of this machine in one answer; call this first. Gives an overall verdict (ok, warn, crit), problems with the most urgent first, what could not be checked, every drive's free space, memory, CPU use and the busiest processes. Takes a few seconds on first run while live baselines are sampled.",
             json!({}),
             &[],
         ),
@@ -972,7 +1012,7 @@ fn tools(allow_prune: bool) -> Vec<Value> {
                 "path": text("Absolute path of a drive or folder"),
                 "top": int(1, 50, "Folders to return (default 10)"),
                 "files": int(0, 50, "Files to return (default 10)"),
-                "depth": int(1, 5, "Levels of folders to list (default 1)"),
+                "depth": int(1, 10, "Levels of folders to list (default 1)"),
                 "rank_by": one_of(["size", "files"], "Rank folders by size, or by number of files to find what uses up inodes (default size)"),
                 "timeout_secs": int(1, 600, "Stop and return what was found after this long (default 45). Many clients give up after 60; scanning a subfolder is better than a longer limit"),
             }),
@@ -984,7 +1024,7 @@ fn tools(allow_prune: bool) -> Vec<Value> {
             "Processes with files open for writing on a drive or folder, fastest first, and space held by deleted files that are still open. other_active_writers wrote during the sample but had no file open there: compare both lists. The write rate covers all drives together, so do not attribute it to one drive. processes_not_permitted counts processes that could not be checked without root.",
             json!({
                 "path": text("Absolute path of a drive or folder (default: every drive)"),
-                "sample_secs": int(1, 10, "How long to measure (default 2)"),
+                "sample_secs": int(1, 60, "How long to measure (default 2)"),
                 "top": int(1, 50, "Processes to return (default 10)"),
             }),
             &[],

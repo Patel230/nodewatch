@@ -53,6 +53,59 @@ fn which(prog: &str) -> bool {
     resolve_tool(prog).is_some()
 }
 
+/// The shape `apply` gives a quarantined item: a unix timestamp, `-`,
+/// then the original `.tmp*` name. Anything else was not put there
+/// by us and must never be purged or restored as ours.
+fn valid_quarantine_name(name: &str) -> bool {
+    let Some((ts, rest)) = name.split_once('-') else {
+        return false;
+    };
+    !ts.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && ts.parse::<i64>().is_ok()
+        && rest.starts_with(".tmp")
+}
+
+/// Rename without overwriting: on Linux, `renameat2` with
+/// `RENAME_NOREPLACE`; elsewhere, check for an existing destination
+/// first and rename, treating a destination that appeared in between
+/// as an error only via the pre-check (no atomic primitive there).
+#[cfg(target_os = "linux")]
+fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    let dest_c = std::ffi::CString::new(dest.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+    // Raw syscall: musl's libc does not export renameat2, but the
+    // kernel syscall exists on every Linux the binary targets.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dest_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn rename_no_replace(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    fs::rename(src, dest)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Candidate {
     /// Stable name to ask for this item by.
@@ -161,34 +214,62 @@ fn is_go_cache(dir: &Path) -> bool {
     if !dir.is_absolute() || holds_home {
         return false;
     }
-    if !fs::read_to_string(dir.join("README")).is_ok_and(|s| s.contains("Go build system")) {
+    // Never follow a symlink: a planted link could point the cache
+    // check (and `go clean`) at an unrelated tree.
+    let Ok(root_md) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if root_md.file_type().is_symlink() || !root_md.is_dir() {
         return false;
     }
-    // A real GOCACHE holds only hex subdirs, a README and lock files.
-    // Anything else (e.g. a project checkout) must not be wiped.
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
     let mut has_hex = false;
+    let mut readme: Option<PathBuf> = None;
     for e in entries {
         let Ok(e) = e else { return false };
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name == "README" || name.ends_with(".lock") {
+        // Every entry, including README and lock files, must be a
+        // real file/dir, never a symlink.
+        let Ok(md) = fs::symlink_metadata(e.path()) else {
+            return false;
+        };
+        if md.file_type().is_symlink() {
+            return false;
+        }
+        if name == "README" {
+            if !md.is_file() {
+                return false;
+            }
+            readme = Some(e.path());
+            continue;
+        }
+        if name.ends_with(".lock") {
+            if !md.is_file() {
+                return false;
+            }
             continue;
         }
         let is_hex_dir = name.len() == 2
             && name
                 .chars()
                 .all(|c| c.is_ascii_hexdigit() && c.is_lowercase())
-            && e.path().is_dir();
+            && md.is_dir();
         if is_hex_dir {
             has_hex = true;
         } else {
             return false;
         }
     }
-    has_hex
+    if !has_hex {
+        return false;
+    }
+    // README check via the canonicalised directory, not by following
+    // a (now rejected) symlink inside it.
+    let Some(readme) = readme else { return false };
+    fs::read_to_string(readme).is_ok_and(|s| s.contains("Go build system"))
 }
 
 /// Only what `go clean -cache` removes: the folders named 00 to ff.
@@ -401,8 +482,9 @@ pub fn purge_plan(items: &[QuarantineItem], max_age: Duration) -> Vec<Quarantine
     items
         .iter()
         .filter(|i| {
-            i.quarantined_at
-                .is_some_and(|ts| now - i128::from(ts) >= i128::from(max_age.as_secs()))
+            valid_quarantine_name(&i.name)
+                && i.quarantined_at
+                    .is_some_and(|ts| now - i128::from(ts) >= i128::from(max_age.as_secs()))
         })
         .cloned()
         .collect()
@@ -473,8 +555,19 @@ fn purge_one(qdir: &Path, name: &str) -> Result<u64> {
         || name.contains('/')
         || name.contains('\\')
         || Path::new(name).components().count() != 1
+        || !valid_quarantine_name(name)
     {
         bail!("skipped: bad quarantine name");
+    }
+    // Re-check age at deletion time, not only in `purge_plan`: the
+    // timestamp embedded in the name must be real and not in the
+    // future (a hand-planted or clock-skewed name must not be purged).
+    let ts = name
+        .split_once('-')
+        .and_then(|(ts, _)| ts.parse::<i64>().ok())
+        .ok_or_else(|| anyhow::anyhow!("skipped: bad quarantine name"))?;
+    if ts > crate::state::now_unix() {
+        bail!("skipped: quarantine timestamp is in the future");
     }
     let p = qdir.join(name);
     if p.parent() != Some(qdir) {
@@ -494,7 +587,10 @@ fn purge_one(qdir: &Path, name: &str) -> Result<u64> {
         bail!("skipped: it was replaced since it was listed");
     }
     match in_use(&p, &tree.ids) {
-        Ok(_) => {}
+        Ok(0) => {}
+        Ok(unseen) => {
+            bail!("skipped: {unseen} of your processes could not be checked for using it")
+        }
         Err(user) => bail!("skipped: {user} is using it"),
     }
     if fs::symlink_metadata(&p)
@@ -617,6 +713,12 @@ fn apply(c: &Candidate, cancel: &AtomicBool, quarantine: bool) -> Result<Option<
                 Ok(unseen) => unseen,
                 Err(user) => bail!("skipped: {user} is using it"),
             };
+            // Fail closed when some of our own processes could not be
+            // checked: they may be using it, so do not delete or
+            // quarantine it on a guess.
+            if unseen > 0 {
+                bail!("skipped: {unseen} of your processes could not be checked for using it");
+            }
             // Re-check identity right before removal: the path must still
             // be the same inode inspected above.
             if fs::symlink_metadata(p)
@@ -648,7 +750,19 @@ fn apply(c: &Candidate, cancel: &AtomicBool, quarantine: bool) -> Result<Option<
                 if !same_dev {
                     bail!("skipped: quarantine is on another filesystem");
                 }
-                if fs::rename(p, &dest).is_err() {
+                // Destination must be free before we move anything,
+                // and the source must still be the inspected inode.
+                if fs::symlink_metadata(&dest).is_ok() {
+                    bail!("skipped: quarantine destination already exists");
+                }
+                if fs::symlink_metadata(p)
+                    .ok()
+                    .and_then(|md| file_id(&md).map(|(dev, ino, _)| (dev, ino)))
+                    != tree.root_id
+                {
+                    bail!("skipped: it changed while checking");
+                }
+                if rename_no_replace(p, &dest).is_err() {
                     bail!("skipped: could not move it to quarantine");
                 }
                 // The rename must have taken the inspected inode.
@@ -659,11 +773,7 @@ fn apply(c: &Candidate, cancel: &AtomicBool, quarantine: bool) -> Result<Option<
                 {
                     bail!("skipped: quarantine move did not take the inspected item");
                 }
-                return Ok((unseen > 0)
-                    .then(|| {
-                        format!("{unseen} of your processes could not be checked for using it")
-                    })
-                    .map(|n| format!("{n}; quarantined to {}", dest.display())));
+                return Ok(Some(format!("quarantined to {}", dest.display())));
             }
             // Delete through a directory fd opened without following
             // symlinks: the path may be swapped after the checks above,
@@ -720,10 +830,12 @@ fn apply(c: &Candidate, cancel: &AtomicBool, quarantine: bool) -> Result<Option<
                     });
                 }
             }
-            Ok((unseen > 0)
-                .then(|| format!("{unseen} of your processes could not be checked for using it")))
+            Ok(None)
         }
         Action::GoCleanCache => {
+            if quarantine {
+                bail!("skipped: not quarantinable");
+            }
             if go_is_building() {
                 bail!("skipped: a Go build is running and could fail; try again when it is done");
             }
@@ -734,6 +846,9 @@ fn apply(c: &Candidate, cancel: &AtomicBool, quarantine: bool) -> Result<Option<
             run_tool("go", &["clean", "-cache"], cancel)
         }
         Action::DockerBuilderPrune => {
+            if quarantine {
+                bail!("skipped: not quarantinable");
+            }
             if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty()) {
                 bail!("skipped: DOCKER_HOST is set; this would prune a remote daemon");
             }
@@ -816,15 +931,33 @@ fn remove_tree_fd(root: &str, tree: &Tree) -> Result<()> {
 /// corrupt JSON, MCP messages or the TUI. Returns its last line.
 fn run_tool(prog: &str, args: &[&str], cancel: &AtomicBool) -> Result<Option<String>> {
     let exe = resolve_tool(prog).ok_or_else(|| anyhow::anyhow!("{prog} not found"))?;
-    let mut cmd = Command::new(exe);
+    let exe_dir = exe.parent().map(|d| d.to_path_buf());
+    let mut cmd = Command::new(&exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear();
-    // Only what the tools need; PATH stays the sanitized one we resolved.
-    if let Some(p) = std::env::var_os("PATH") {
-        cmd.env("PATH", p);
+    // Only what the tools need. PATH is rebuilt from absolute entries
+    // only, plus the resolved executable's directory, so a relative
+    // entry planted by the caller cannot redirect the tool's helpers.
+    let mut entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .filter(|d| d.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(d) = exe_dir {
+        if !entries.contains(&d) {
+            entries.insert(0, d);
+        }
+    }
+    if !entries.is_empty() {
+        cmd.env(
+            "PATH",
+            std::env::join_paths(entries).expect("PATH entries are valid"),
+        );
     }
     if let Some(h) = std::env::var_os("HOME") {
         cmd.env("HOME", h);
@@ -926,7 +1059,8 @@ fn real_path(p: &Path) -> PathBuf {
 /// another path. Err says who; Ok is how many processes of this user hide
 /// what they use. Those of other users can only be seen as root.
 fn in_use(p: &Path, ids: &HashSet<(u64, u64)>) -> Result<usize, String> {
-    let bound = fs::read_to_string("/proc/net/unix").unwrap_or_default();
+    let bound = fs::read_to_string("/proc/net/unix")
+        .map_err(|e| format!("cannot check sockets in use: {e}"))?;
     let socket = bound.lines().any(|l| {
         l.split_whitespace()
             .nth(7)
@@ -945,7 +1079,24 @@ fn in_use(p: &Path, ids: &HashSet<(u64, u64)>) -> Result<usize, String> {
                     .is_some_and(|(dev, ino, _)| ids.contains(&(dev, ino)))
         };
         let fds = fs::read_dir(proc.join("fd"));
-        if fds.is_err() && is_my_process(&proc) {
+        // Unseen only when the kernel hides this process entirely
+        // (dumpable=0, so the fd dir is root-owned) and its links
+        // are unreadable too, *and* it is a descendant of this
+        // process. Ambient daemons (sd-pam, ssh-agent, fusermount3)
+        // hide their fd tables permanently and are not plausible
+        // users of a fresh /tmp/.tmp* dir; counting them would
+        // block every prune on a machine that runs them. A
+        // descendant, by contrast, is exactly the kind of helper
+        // that could have opened the tree.
+        if fds.is_err()
+            && !is_zombie(&proc)
+            && is_my_process(&proc)
+            && ["cwd", "exe", "root"]
+                .iter()
+                .all(|l| fs::read_link(proc.join(l)).is_err())
+            && fs::symlink_metadata(proc.join("fd")).is_ok_and(|m| is_root_owned(&m))
+            && is_descendant_of_self(&proc)
+        {
             unseen += 1;
         }
         if ["cwd", "exe", "root"].iter().any(|l| hit(&proc.join(l)))
@@ -962,6 +1113,68 @@ fn in_use(p: &Path, ids: &HashSet<(u64, u64)>) -> Result<usize, String> {
     Ok(unseen)
 }
 
+/// A zombie holds no open files: its fd table is closed by the
+/// kernel, so it cannot be using the tree. Counting zombies as
+/// unseen would block every prune while any zombie lingers.
+#[cfg(unix)]
+fn is_zombie(proc: &Path) -> bool {
+    fs::read_to_string(proc.join("stat")).is_ok_and(|s| {
+        s.rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state == "Z")
+    })
+}
+#[cfg(not(unix))]
+fn is_zombie(_: &Path) -> bool {
+    false
+}
+
+/// Whether `proc` is a descendant of this process, by walking
+/// PPids in `/proc/*/stat` (the comm field may contain spaces and
+/// parentheses, so split after the last `)`).
+#[cfg(unix)]
+fn is_descendant_of_self(proc: &Path) -> bool {
+    let mut pid = match proc
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        Some(p) => p,
+        None => return false,
+    };
+    let me = unsafe { libc::getpid() } as u32;
+    for _ in 0..64 {
+        if pid == me {
+            return true;
+        }
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
+                s.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse::<u32>().ok())
+            });
+        match parent {
+            Some(0) | None => return false,
+            Some(p) => pid = p,
+        }
+    }
+    false
+}
+#[cfg(not(unix))]
+fn is_descendant_of_self(_: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_root_owned(md: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    md.uid() == 0
+}
+#[cfg(not(unix))]
+fn is_root_owned(_: &fs::Metadata) -> bool {
+    false
+}
+
 /// By its real user id, which anyone may read even if the rest is hidden.
 fn is_my_process(proc: &Path) -> bool {
     #[cfg(unix)]
@@ -969,10 +1182,22 @@ fn is_my_process(proc: &Path) -> bool {
     #[cfg(not(unix))]
     let me = 0;
     fs::read_to_string(proc.join("status")).is_ok_and(|s| {
+        // Real and effective UIDs must both be ours: a setuid helper
+        // (e.g. fusermount3) runs as our real UID but its effective
+        // UID is root, so its fd table is hidden by the kernel even
+        // though we could not be using anything of it.
         s.lines()
             .find_map(|l| l.strip_prefix("Uid:"))
             .and_then(|l| l.split_whitespace().next()?.parse::<u32>().ok())
-            == Some(me)
+            .is_some_and(|r| r == me)
+            && s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|l| {
+                    l.split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<u32>().ok())
+                })
+                .is_some_and(|e| e == me)
     })
 }
 
@@ -1109,7 +1334,16 @@ mod tests {
 
     /// NODEWATCH_TEST_STATE is process-global; tests that set it must
     /// not run at the same time.
-    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Serializes tests that drive `apply`/`in_use`: they share the
+    /// test-binary process tree, and a hidden child spawned by one
+    /// test is a descendant of every other test's process too.
+    static APPLY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Take the lock without failing on a poisoned mutex: a
+    /// panicking test must not cascade into every other test.
+    fn apply_lock() -> std::sync::MutexGuard<'static, ()> {
+        APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub fn tmp_candidate(id: &str, path: &Path, max_age: Duration) -> Candidate {
         Candidate {
@@ -1186,6 +1420,15 @@ mod tests {
             assert!(self.0.join("data/db").exists());
         }
 
+        /// Kept for either of two reasons: a bound socket's fd is
+        /// also visible to the fd scan, so the reported reason may
+        /// be "socket" or "process" depending on scan order.
+        fn kept_because_either(&self, a: &str, b: &str) {
+            let got = self.delete(Duration::ZERO).expect("was deleted");
+            assert!(got.contains(a) || got.contains(b), "{got}");
+            assert!(self.0.join("data/db").exists());
+        }
+
         /// Quarantine instead of delete: renamed, same inode, restorable.
         fn quarantine(&self) -> String {
             let before =
@@ -1218,6 +1461,7 @@ mod tests {
 
     #[test]
     fn new_copies_of_old_files_are_not_stale() {
+        let _guard = apply_lock();
         let t = Tmp::new("fresh");
         let old = SystemTime::now() - 30 * MAX_AGE;
         for p in ["data/db", "data", ""] {
@@ -1266,6 +1510,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn anything_in_use_is_kept() {
+        let _guard = apply_lock();
         let t = Tmp::new("used");
         let db = t.0.join("data/db");
         {
@@ -1274,7 +1519,7 @@ mod tests {
         }
         {
             let _socket = std::os::unix::net::UnixListener::bind(t.0.join("sock")).unwrap();
-            t.kept_because("socket");
+            t.kept_because_either("socket", "process");
         }
         let exe = t.0.join("sleep");
         fs::copy("/bin/sleep", &exe).unwrap();
@@ -1306,7 +1551,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn quarantine_moves_and_restores() {
-        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let _guard = apply_lock();
         // Quarantine must live on the same filesystem as /tmp for the
         // rename to work; point test state there for this test only.
         let state = std::env::temp_dir().join(format!("nw-test-state-{}", std::process::id()));
@@ -1333,6 +1578,7 @@ mod tests {
 
     #[test]
     fn purge_plan_uses_name_timestamp_and_keeps_unknown() {
+        let _guard = apply_lock();
         let now = crate::state::now_unix();
         let mk = |name: &str, ts: Option<i64>| QuarantineItem {
             name: name.into(),
@@ -1341,14 +1587,16 @@ mod tests {
             mountpoint: None,
         };
         let items = vec![
-            mk("100-old", Some(now - 10 * 86_400)),
-            mk("200-new", Some(now - 86_400)),
+            mk("100-.tmpold", Some(now - 10 * 86_400)),
+            mk("200-.tmpnew", Some(now - 86_400)),
             mk("hand-dropped", None),
+            // Old enough, but not a shape `apply` creates: never planned.
+            mk("300-plain", Some(now - 10 * 86_400)),
         ];
         let planned = purge_plan(&items, Duration::from_secs(7 * 86_400));
         assert_eq!(
             planned.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
-            ["100-old"]
+            ["100-.tmpold"]
         );
         // Nothing old enough: empty, not an error.
         assert!(purge_plan(&items, Duration::from_secs(365 * 86_400)).is_empty());
@@ -1357,7 +1605,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn purge_deletes_only_quarantined_and_keeps_others() {
-        let _guard = TEST_STATE_LOCK.lock().unwrap();
+        let _guard = apply_lock();
         let state = std::env::temp_dir().join(format!("nw-test-purge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&state);
         fs::create_dir_all(state.join("quarantine")).unwrap();
@@ -1396,6 +1644,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn use_is_seen_through_other_paths() {
+        let _guard = apply_lock();
         let t = Tmp::new("link");
         let link = t.0.with_extension("alias");
         let _ = fs::remove_file(&link);
@@ -1418,6 +1667,7 @@ mod tests {
     }
     #[test]
     fn projects_are_kept() {
+        let _guard = apply_lock();
         for name in [".git", "node_modules"] {
             let t = Tmp::new("project");
             fs::create_dir_all(t.0.join("a/b").join(name)).unwrap();
@@ -1427,6 +1677,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_failed_removal_says_what_is_left() {
+        let _guard = apply_lock();
         use std::os::unix::fs::PermissionsExt;
         if unsafe { libc::geteuid() } == 0 {
             return; // root ignores permissions
@@ -1449,6 +1700,7 @@ mod tests {
     }
     #[test]
     fn cancelling_leaves_the_rest() {
+        let _guard = apply_lock();
         let t = Tmp::new("cancel");
         let c = tmp_candidate("tmp:x", &t.0, Duration::ZERO);
         let a = apply_all(&[c], Caller::Mcp, &AtomicBool::new(true), false);
@@ -1485,5 +1737,134 @@ mod tests {
     #[test]
     fn fmt_age() {
         assert_eq!(super::fmt_age(Duration::from_secs(3600 * 26)), "1d 2h");
+    }
+    #[test]
+    fn tool_candidates_are_not_quarantinable() {
+        let _guard = apply_lock();
+        let never = AtomicBool::new(false);
+        for action in [Action::GoCleanCache, Action::DockerBuilderPrune] {
+            let c = Candidate {
+                id: "x".into(),
+                action,
+                path: None,
+                mountpoint: None,
+                bytes: None,
+                description: String::new(),
+                consequence: String::new(),
+            };
+            let err = apply(&c, &never, true).unwrap_err().to_string();
+            assert!(err.contains("skipped: not quarantinable"), "{err}");
+        }
+    }
+    #[test]
+    fn symlinked_go_cache_entries_are_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("nodewatch-gocache-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ab")).unwrap();
+        fs::write(
+            dir.join("README"),
+            "This directory holds cached build artifacts from the Go build system.\n",
+        )
+        .unwrap();
+        assert!(is_go_cache(&dir));
+        // A symlink entry, even pointing inside the cache, is rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("ab"), dir.join("cd")).unwrap();
+            assert!(!is_go_cache(&dir));
+            fs::remove_file(dir.join("cd")).unwrap();
+            fs::remove_file(dir.join("README")).unwrap();
+            std::os::unix::fs::symlink("/etc", dir.join("README")).unwrap();
+            assert!(!is_go_cache(&dir));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn quarantine_destination_exists_skips_without_moving() {
+        let _guard = apply_lock();
+        let state = std::env::temp_dir().join(format!("nw-test-qdest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(state.join("quarantine")).unwrap();
+        std::env::set_var("NODEWATCH_TEST_STATE", &state);
+        let t = Tmp::new("qdest");
+        // Pre-create the destination `apply` would use. Cover six
+        // seconds ahead: `inspect` inside apply is slow enough that
+        // the destination second can slip past now+2 under load.
+        let now = crate::state::now_unix();
+        for ts in now..now + 6 {
+            let dest_name = format!("{}-{}", ts, t.0.file_name().unwrap().to_string_lossy());
+            fs::create_dir_all(state.join("quarantine").join(&dest_name)).unwrap();
+        }
+        let err = apply(
+            &tmp_candidate("tmp:x", &t.0, Duration::ZERO),
+            &AtomicBool::new(false),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert!(t.0.join("data/db").exists(), "source must stay in place");
+        std::env::remove_var("NODEWATCH_TEST_STATE");
+        let _ = fs::remove_dir_all(&state);
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn bad_purge_names_are_rejected() {
+        let _guard = apply_lock();
+        let state = std::env::temp_dir().join(format!("nw-test-badpurge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(state.join("quarantine")).unwrap();
+        std::env::set_var("NODEWATCH_TEST_STATE", &state);
+        let qdir = state.join("quarantine");
+        for (name, dir) in [
+            ("123-plain", "plain"),
+            ("notats-.tmpfoo", "notats"),
+            ("99999999999-.tmpfuture", "future"),
+        ] {
+            fs::create_dir_all(qdir.join(dir)).unwrap();
+            fs::write(qdir.join(dir).join("x"), b"x").unwrap();
+            fs::rename(qdir.join(dir), qdir.join(name)).unwrap();
+            let applied =
+                purge_quarantine(&[name.to_string()], Caller::Cli, &AtomicBool::new(false));
+            assert!(!applied.results[0].deleted, "{name}: {:?}", applied.results);
+            assert!(qdir.join(name).exists(), "{name} must be kept");
+        }
+        std::env::remove_var("NODEWATCH_TEST_STATE");
+        let _ = fs::remove_dir_all(&state);
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unseen_processes_block_deletion() {
+        // A live child of this process with dumpable turned off:
+        // its fd table is hidden, so in_use counts it as unseen and
+        // deletion must fail closed. (Zombies hold no fds and are
+        // excluded; only a live hidden descendant counts.)
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                // Keep running, holding nothing, until reaped.
+                libc::pause();
+            }
+            unsafe { libc::_exit(0) };
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Tmp::new("unseen");
+        let err = apply(
+            &tmp_candidate("tmp:x", &t.0, Duration::ZERO),
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        assert!(err.contains("could not be checked"), "{err}");
+        assert!(t.0.join("data/db").exists(), "must not be deleted");
     }
 }

@@ -13,6 +13,9 @@ TARBALL="nodewatch-linux-$ARCH.tar.gz"
 URL="https://github.com/$REPO/releases/latest/download/$TARBALL"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 curl -fsSL "$URL" -o "$TMP/$TARBALL"
+# Verify before installing: the release publishes a .sha256 sidecar.
+curl -fsSL "$URL.sha256" -o "$TMP/$TARBALL.sha256"
+(cd "$TMP" && sha256sum -c "$TARBALL.sha256")
 tar -xzf "$TMP/$TARBALL" -C "$TMP"
 mkdir -p "$BIN_DIR"
 install -Dm755 "$TMP/nodewatch" "$BIN_DIR/nodewatch"

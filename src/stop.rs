@@ -33,8 +33,10 @@ extern "C" fn handle_unless_critical(signal: libc::c_int) {
 
 #[cfg(unix)]
 fn end_by(signal: libc::c_int) {
+    // `raise` is async-signal-safe; restoring the default disposition
+    // from inside the handler is not, so only raise and let the
+    // previously installed default (or a second signal) terminate.
     unsafe {
-        libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
     }
 }

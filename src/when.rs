@@ -35,7 +35,9 @@ const MONTHS: [&str; 12] = [
 /// `22 Dec 13:50`, in local time.
 #[cfg(unix)]
 pub fn local(ts: i64) -> String {
-    let t = ts as libc::time_t;
+    // `libc::time_t` is deprecated on musl 1.2.0; i64 is its width
+    // on every supported target (LP64).
+    let t: i64 = ts;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return rfc3339(ts);

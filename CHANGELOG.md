@@ -3,8 +3,8 @@
 ## 0.3.0
 
 ### Added
-- `nodewatch` alone prints a short summary; `nodewatch report --json` is the
-  same as one complete answer for agents.
+- `nodewatch` alone prints a short summary; `nodewatch report --json` is
+  the same as one complete answer for agents.
 - `nodewatch mcp`: a read-only MCP server (`--allow-prune` adds deletion).
 - `nodewatch guide`, a skill in `skills/nodewatch`, and `AGENTS.md`.
 - `--json` for every command, and JSON errors on stderr.
@@ -14,7 +14,17 @@
 - `scan --depth`, `--by files`, `--timeout`, and a progress line.
 - `history --since`, with a forecast of when a drive fills up. The summary
   saves a snapshot for it at most once an hour.
-- Dashboard: commands run in the background, output scrolls, Ctrl-C works.
+- `prune --quarantine` moves stale `/tmp` items into a quarantine instead of
+  deleting them; `prune --list`, `restore <name>` and `purge-quarantine`
+  (dry-run first, typed confirmation) manage it.
+- `watch --fail-on warn|crit` exits 1/2 on a bad sample; `history --last N`;
+  `scan --top`/`--files`; `writers --sample`/`--top`; `sys --procs`/`--by`;
+  `completions` for bash, zsh and fish.
+- `nodewatch net` and MCP `net_status` for listening sockets, failed
+  systemd units and containers.
+- Live 3-sample baselines when stored history is too thin, so `doctor` can
+  flag readings unusual for this machine without history.
+- `doctor` checks live I/O write rates and tracks listener trends.
 
 ### Changed
 - **`prune --apply` asks first.** Scripts need `--yes` with `--id` or `--all`.
@@ -38,11 +48,8 @@
 - `doctor` reports `unknown` when nothing could be measured, and checks
   SMART on `mmcblk`/`xvda` drives.
 - MCP `ping` answers for modern clients; `apply_cleanup` is serialized.
-- The TUI refreshes and deletes on background threads, and state files are
-  `0600`, fsynced, and rotated.
+- State files are `0600`, fsynced, and rotated.
 - `prune` no longer takes temporary folders that hold a project or a mounted
   drive, that a program is running from, or that were only just copied there.
-- Unknown values are no longer shown as 0.
-- The dashboard restores the terminal after a crash or `kill`.
 - Piping into `head` no longer crashes.
 - Drive sizes on macOS; USB drives shown as SATA; missing NVMe temperature.

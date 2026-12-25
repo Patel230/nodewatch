@@ -33,9 +33,11 @@ docs (cleanmcp, disk-janitor, linux-cleanup, safesweep, FreeMyDisk).
   SMART + network listeners + failed units + containers in one verdict,
   with a `next` command per problem. Netdata/Prometheus do more, but
   need daemons, dashboards and separate exporters.
-- **Agent-native**: 11 MCP tools (10 read-only + `plan_cleanup`),
-  `apply_cleanup` behind `--allow-prune`, `plan_cleanup` + `confirm:
-  true` + session-scoped allowlist. Every deletion is fd/inode
+- **Agent-native**: 13 MCP tools by default (11 read-only, including
+  `plan_cleanup`, plus quarantine list/plan), 17 with `--allow-prune`
+  (`apply_cleanup`, `quarantine_cleanup`, `restore_quarantine`,
+  `purge_quarantine`), each behind `plan_cleanup` + `confirm: true`
+  + session-scoped allowlist. Every deletion is fd/inode
   re-validated and audit-logged to `prune.jsonl`. No tool in the field
   combines plan/confirm/session-allowlist with health diagnosis.
 - **Honest unknown**: missing data is `null` / "not checked", never 0.

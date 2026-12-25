@@ -89,6 +89,24 @@ pub fn query(device: &str) -> SmartInfo {
             };
         }
     };
+    // Drain both pipes on reader threads so a chatty smartctl cannot
+    // deadlock on a full pipe buffer while we poll for exit.
+    let stdout_handle = child.stdout.take().map(|mut so| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            use std::io::Read as _;
+            let _ = so.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            use std::io::Read as _;
+            let _ = se.read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let status = loop {
         match child.try_wait() {
@@ -99,6 +117,8 @@ pub fn query(device: &str) -> SmartInfo {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_handle.map(|h| h.join());
+                let _ = stderr_handle.map(|h| h.join());
                 return SmartInfo {
                     raw: "smartctl timed out".into(),
                     ..parse(device, None, b"", b"")
@@ -107,16 +127,12 @@ pub fn query(device: &str) -> SmartInfo {
             Err(_) => break None,
         }
     };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut so) = child.stdout.take() {
-        use std::io::Read;
-        let _ = so.read_to_end(&mut stdout);
-    }
-    if let Some(mut se) = child.stderr.take() {
-        use std::io::Read;
-        let _ = se.read_to_end(&mut stderr);
-    }
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let code = status.and_then(|s| s.code());
     parse(device, code, &stdout, &stderr)
 }

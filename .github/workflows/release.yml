@@ -45,8 +45,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
-      - name: Install musl linker (aarch64 only)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
+      - name: Install musl linker (both musl targets use rust-lld)
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'
         run: rustup component add llvm-tools-preview
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package

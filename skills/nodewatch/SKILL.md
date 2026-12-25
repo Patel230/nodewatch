@@ -17,18 +17,26 @@ anything.
 
 | Question | Command |
 |---|---|
-| What is wrong? | `nodewatch report --json` |
-| All drives at a glance? | `nodewatch status --json` |
-| What is using space? | `nodewatch scan /path --json --timeout 60` |
+| What is wrong? | `nodewatch report --json` (or `nodewatch doctor --json`; `--all` also lists checks that passed) |
+| All drives at a glance? | `nodewatch status --json` (`--no-record` skips saving a snapshot) |
+| What is using space? | `nodewatch scan /path --json --timeout 60` (`--top N --files N --depth 1-10`) |
 | What is using up inodes? | `nodewatch scan /path --by files --json` |
-| Who is writing? | `nodewatch writers /path --json` |
-| Did it grow? | `nodewatch history --since 24h --json` (`forecasts` is least-squares, r²-gated) |
-| What is slow? | `nodewatch sys --json` and `nodewatch io --json` |
+| Who is writing? | `nodewatch writers /path --json` (`--sample 1-60 --top N`) |
+| Did it grow? | `nodewatch history --since 24h --json` (`forecasts` is least-squares, r²-gated); `nodewatch history --last N --json` lists recent snapshots |
+| What is slow? | `nodewatch sys --json` (`--procs N --by cpu\|mem`) and `nodewatch io --json` |
 | What uses the most memory? | `nodewatch sys --by mem --json` |
 | What listens / what failed? | `nodewatch net --json` |
-| Stream health over time? | `nodewatch watch --interval 10 --count 3 --json` |
+| Stream health over time? | `nodewatch watch --interval 10 --count 3 --json` (`--fail-on warn\|crit` exits 1/2 on a bad sample); bare `nodewatch watch` on a terminal opens a full-screen dashboard |
 | Are the drives healthy? | `sudo nodewatch smart --json` |
 | What is safe to delete? | `nodewatch prune --json` |
+| List quarantined items? | `nodewatch prune --list --json`; `nodewatch restore <name>` puts one back; `nodewatch purge-quarantine` previews a purge (default 7d, `--older-than PERIOD`) |
+
+MCP tools (13 by default, 17 with `--allow-prune`): `machine_report`,
+`scan_path`, `top_writers`, `disk_growth`, `system_info`, `drive_health`,
+`io_rates`, `list_cleanup`, `net_status`, `plan_cleanup`, `forecast`,
+`list_quarantine`, `plan_purge_quarantine`, and with `--allow-prune`:
+`apply_cleanup`, `quarantine_cleanup`, `restore_quarantine`,
+`purge_quarantine`.
 
 ## Reading the answers
 

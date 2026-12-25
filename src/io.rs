@@ -61,13 +61,14 @@ fn is_whole_disk(name: &str) -> bool {
 }
 
 /// Since-boot counters for every whole disk.
-pub fn counters() -> BTreeMap<String, Counters> {
-    let data = std::fs::read_to_string("/proc/diskstats").unwrap_or_default();
-    data.lines()
+pub fn counters() -> Result<BTreeMap<String, Counters>, std::io::Error> {
+    let data = std::fs::read_to_string("/proc/diskstats")?;
+    Ok(data
+        .lines()
         .filter_map(parse_line)
         .filter(|(name, _)| is_whole_disk(name))
         .map(|(name, c)| (name.to_string(), c))
-        .collect()
+        .collect())
 }
 
 fn rates(
@@ -104,13 +105,12 @@ fn rates(
 }
 
 /// Sample twice `interval` apart and return per-device rates.
-pub fn sample_rates(interval: Duration, cancel: &AtomicBool) -> Vec<Rate> {
+pub fn sample_rates(interval: Duration, cancel: &AtomicBool) -> Result<Vec<Rate>, std::io::Error> {
     let start = Instant::now();
-    let before = counters();
+    let before = counters()?;
     crate::stop::sleep(interval, cancel);
-    // Divide by the time that really passed: a busy machine oversleeps.
     let secs = start.elapsed().as_secs_f64();
-    rates(&before, &counters(), secs)
+    Ok(rates(&before, &counters()?, secs))
 }
 
 #[cfg(test)]
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn counters_skip_partitions() {
-        for name in counters().keys() {
+        for name in counters().unwrap().keys() {
             assert!(
                 !std::path::Path::new(&format!("/sys/class/block/{name}/partition")).exists(),
                 "{name} is a partition"
@@ -173,7 +173,7 @@ mod tests {
     }
     #[test]
     fn rates_non_negative() {
-        for r in &sample_rates(Duration::from_millis(50), &AtomicBool::new(false)) {
+        for r in &sample_rates(Duration::from_millis(50), &AtomicBool::new(false)).unwrap() {
             assert!(r.read_kbs >= 0.0 && r.write_kbs >= 0.0);
         }
     }

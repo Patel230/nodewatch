@@ -22,8 +22,8 @@ pub struct Stats {
     pub size: u64,
     pub used: u64,
     pub avail: u64,
-    pub inodes: u64,
-    pub inodes_used: u64,
+    pub inodes: Option<u64>,
+    pub inodes_used: Option<u64>,
     /// Set if this is a second mount of a drive listed under another
     /// mountpoint (a bind mount), so it is not counted twice.
     #[serde(default)]
@@ -42,7 +42,10 @@ impl Stats {
     }
     /// None where the filesystem has no fixed number of inodes (FAT, btrfs).
     pub fn inode_pct(&self) -> Option<f64> {
-        (self.inodes > 0).then(|| self.inodes_used as f64 / self.inodes as f64 * 100.0)
+        match (self.inodes, self.inodes_used) {
+            (Some(total), Some(used)) if total > 0 => Some(used as f64 / total as f64 * 100.0),
+            _ => None,
+        }
     }
 }
 
@@ -159,8 +162,8 @@ pub fn stat(m: &Mount) -> Result<Stats> {
         size: st.f_blocks as u64 * bsize,
         used: used_blocks * bsize,
         avail: st.f_bavail as u64 * bsize,
-        inodes: st.f_files as u64,
-        inodes_used,
+        inodes: Some(st.f_files as u64),
+        inodes_used: Some(inodes_used),
         alias_of: None,
     })
 }
@@ -179,8 +182,8 @@ pub fn stat(m: &Mount, disks: &sysinfo::Disks) -> Result<Stats> {
                 size: total,
                 used: total.saturating_sub(avail),
                 avail,
-                inodes: 0,
-                inodes_used: 0,
+                inodes: None,
+                inodes_used: None,
                 alias_of: None,
             });
         }
@@ -430,8 +433,8 @@ mod tests {
             size,
             used,
             avail,
-            inodes: 0,
-            inodes_used: 0,
+            inodes: None,
+            inodes_used: None,
             alias_of: None,
         }
     }

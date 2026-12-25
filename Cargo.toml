@@ -20,7 +20,7 @@ clap_complete = "4"
 
 # Only the non-Linux backend uses sysinfo; Linux reads /proc and /sys.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-sysinfo = { version = "0.38", features = ["system", "disk", "user"] }
+sysinfo = { version = "0.38", features = ["system", "disk"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
